@@ -1,11 +1,25 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
+const crypto = require('node:crypto');
 const app = require('../src/app');
 const db = require('../src/config/database');
+const env = require('../src/config/env');
+const errorHandler = require('../src/middleware/errorHandler');
+const { hashToken } = require('../src/utils/jwt');
+const { isEncryptedSecret, parseTenantSettings } = require('../src/utils/crypto');
 
 let server;
 let baseUrl;
+
+function signMetaWebhook(payload, secret) {
+  const raw = typeof payload === 'string' ? payload : JSON.stringify(payload);
+  return `sha256=${crypto.createHmac('sha256', secret).update(raw).digest('hex')}`;
+}
+
+function signRazorpayPayment(orderId, paymentId, secret) {
+  return crypto.createHmac('sha256', secret).update(`${orderId}|${paymentId}`).digest('hex');
+}
 
 async function req(path, { method = 'GET', body = null, token = null, headers = {} } = {}) {
   const res = await fetch(`${baseUrl}${path}`, {
@@ -143,13 +157,17 @@ test('Analytics reports, Fee Receipt PDF, Exam Rank Card PDF, and Instagram Webh
   assert.equal(rankPdf.status, 200);
   assert.equal(rankPdf.data.subarray(0, 5).toString(), '%PDF-');
 
+  const igSecret = 'test_meta_app_secret_for_webhook';
+  process.env.META_APP_SECRET = igSecret;
+  const igBody = {
+    username: '@test_aspirant',
+    post_title: 'JEE 2026 Batch',
+    comment_text: 'Please share FEE details',
+  };
   const igHook = await req('/webhooks/instagram/yuva-career-academy', {
     method: 'POST',
-    body: {
-      username: '@test_aspirant',
-      post_title: 'JEE 2026 Batch',
-      comment_text: 'Please share FEE details',
-    },
+    headers: { 'X-Hub-Signature-256': signMetaWebhook(igBody, igSecret) },
+    body: igBody,
   });
   assert.equal(igHook.status, 200);
   assert.equal(igHook.data.data.matched, true);
@@ -398,4 +416,399 @@ test('Empty string optional IDs, full CRUD actions, and student/parent portal ac
   await db.query('DELETE FROM enquiries WHERE id = ?', [enqId]);
   await db.query('DELETE FROM fee_plans WHERE id = ?', [fpRes.data.data.id]);
   await db.query('DELETE FROM leave_requests WHERE id = ?', [leaveRes.data.data.id]);
+});
+
+test('Security: Cookie-only web auth does not leak tokens in JSON and enforces CSRF on refresh/logout', async () => {
+  const webLogin = await req('/auth/login', {
+    method: 'POST',
+    body: { email: 'owner@yuvaacademy.in', password: 'Demo@12345', deviceType: 'web' },
+  });
+  assert.equal(webLogin.status, 200);
+  assert.equal(webLogin.data.data.accessToken, undefined);
+  assert.equal(webLogin.data.data.refreshToken, undefined);
+  assert.ok(webLogin.data.data.csrfToken);
+
+  const setCookies = webLogin.headers.getSetCookie ? webLogin.headers.getSetCookie() : [];
+  assert.ok(setCookies.some((c) => c.startsWith('coachingos_access=') && c.includes('HttpOnly')));
+  assert.ok(setCookies.some((c) => c.startsWith('coachingos_refresh=') && c.includes('HttpOnly')));
+
+  const cookieHeader = setCookies.map((c) => c.split(';')[0]).join('; ');
+  const csrfFail = await req('/auth/refresh', {
+    method: 'POST',
+    headers: { Cookie: cookieHeader },
+    body: { deviceType: 'web' },
+  });
+  assert.equal(csrfFail.status, 403);
+  assert.equal(csrfFail.data.code, 'CSRF_INVALID');
+
+  const csrfPass = await req('/auth/refresh', {
+    method: 'POST',
+    headers: { Cookie: cookieHeader, 'X-CSRF-Token': webLogin.data.data.csrfToken },
+    body: { deviceType: 'web' },
+  });
+  assert.equal(csrfPass.status, 200);
+  assert.equal(csrfPass.data.data.accessToken, undefined);
+});
+
+test('Security: Razorpay invalid signatures rejected, valid signature verified, demo payments disabled in production, SaaS invoices protected', async () => {
+  const parentLogin = await req('/auth/login', {
+    method: 'POST',
+    body: { email: 'parent@yuvaacademy.in', password: 'Demo@12345', deviceType: 'android' },
+  });
+  const pToken = parentLogin.data.data.accessToken;
+  const portal = await req('/portal/parent', { token: pToken });
+  const studentId = portal.data.data.activeDashboard.student.id;
+
+  const ownerLogin = await req('/auth/login', {
+    method: 'POST',
+    body: { email: 'owner@yuvaacademy.in', password: 'Demo@12345', deviceType: 'android' },
+  });
+  const oToken = ownerLogin.data.data.accessToken;
+
+  // 1. Disable instant_razorpay_demo in production
+  const prevEnv = process.env.NODE_ENV;
+  process.env.NODE_ENV = 'production';
+  try {
+    const blockedDemo = await req('/fees/submit-upi', {
+      method: 'POST',
+      token: pToken,
+      body: {
+        student_id: studentId,
+        amount: 500,
+        payment_method: 'razorpay',
+        transaction_ref: 'DEMO-PROD-BLOCK',
+        instant_razorpay_demo: true,
+      },
+    });
+    assert.equal(blockedDemo.status, 403);
+    assert.equal(blockedDemo.data.code, 'DEMO_PAYMENT_DISABLED');
+  } finally {
+    process.env.NODE_ENV = prevEnv;
+  }
+
+  // 2. Razorpay order creation + invalid signature rejection + valid verification
+  const orderRes = await req('/fees/razorpay/create-order', {
+    method: 'POST',
+    token: pToken,
+    body: { student_id: studentId, amount: 100 },
+  });
+  assert.equal(orderRes.status, 201);
+  const { orderId } = orderRes.data.data;
+
+  const badSig = await req('/fees/razorpay/verify', {
+    method: 'POST',
+    token: pToken,
+    body: {
+      razorpay_order_id: orderId,
+      razorpay_payment_id: 'pay_test_invalid_1',
+      razorpay_signature: 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef',
+    },
+  });
+  assert.equal(badSig.status, 400);
+  assert.equal(badSig.data.code, 'INVALID_PAYMENT_SIGNATURE');
+
+  const validSigHex = signRazorpayPayment(orderId, 'pay_test_valid_1', env.integrations.razorpayKeySecret);
+  const goodSig = await req('/fees/razorpay/verify', {
+    method: 'POST',
+    token: pToken,
+    body: {
+      razorpay_order_id: orderId,
+      razorpay_payment_id: 'pay_test_valid_1',
+      razorpay_signature: validSigHex,
+    },
+  });
+  assert.equal(goodSig.status, 201);
+  assert.equal(goodSig.data.data.verificationStatus, 'verified');
+
+  // Replay attempt must fail
+  const replayRes = await req('/fees/razorpay/verify', {
+    method: 'POST',
+    token: pToken,
+    body: {
+      razorpay_order_id: orderId,
+      razorpay_payment_id: 'pay_test_valid_1',
+      razorpay_signature: validSigHex,
+    },
+  });
+  assert.equal(replayRes.status, 409);
+
+  // 3. SaaS Invoice direct completion blocked without verified payment or UTR
+  const invList = await req('/tenants/invoices', { token: oToken });
+  const invId = invList.data.data[0].id;
+  const directPay = await req(`/tenants/invoices/${invId}/pay`, {
+    method: 'POST',
+    token: oToken,
+    body: {},
+  });
+  assert.equal(directPay.status, 400);
+  assert.equal(directPay.data.code, 'PAYMENT_VERIFICATION_REQUIRED');
+
+  const saLogin = await req('/auth/login', {
+    method: 'POST',
+    body: { email: 'admin@coachingos.com', password: 'Admin@CoachingOS123!', deviceType: 'android' },
+  });
+  const badPlatformPay = await req(`/platform/invoices/${invId}/pay`, {
+    method: 'PATCH',
+    token: saLogin.data.data.accessToken,
+    body: {},
+  });
+  assert.equal(badPlatformPay.status, 400);
+
+  // Cleanup test payment/order
+  await db.query('DELETE FROM fee_payments WHERE id = ?', [goodSig.data.data.paymentId]);
+  await db.query('DELETE FROM payment_orders WHERE gateway_order_id = ?', [orderId]);
+  await db.query(
+    "UPDATE student_fee_accounts sfa SET paid_amount = (SELECT COALESCE(SUM(amount), 0) FROM fee_payments fp WHERE fp.student_fee_account_id = sfa.id AND fp.verification_status = 'verified') WHERE student_id = ?",
+    [studentId]
+  );
+});
+
+test('Security: Tenant API keys encrypted at rest and redacted from all API responses', async () => {
+  const ownerLogin = await req('/auth/login', {
+    method: 'POST',
+    body: { email: 'owner@yuvaacademy.in', password: 'Demo@12345', deviceType: 'android' },
+  });
+  const oToken = ownerLogin.data.data.accessToken;
+
+  const secretKey = 'AIzaSy_Test_Secret_Key_Do_Not_Leak_9988';
+  const patchRes = await req('/tenants/current', {
+    method: 'PATCH',
+    token: oToken,
+    body: { gemini_api_key: secretKey },
+  });
+  assert.equal(patchRes.status, 200);
+  assert.equal(patchRes.data.data.hasGeminiKey, true);
+  assert.equal(patchRes.data.data.settings_json, undefined);
+  assert.equal(JSON.stringify(patchRes.data).includes(secretKey), false);
+
+  const getRes = await req('/tenants/current', { token: oToken });
+  assert.equal(getRes.status, 200);
+  assert.equal(getRes.data.data.hasGeminiKey, true);
+  assert.equal(getRes.data.data.settings_json, undefined);
+  assert.equal(JSON.stringify(getRes.data).includes(secretKey), false);
+
+  const dbRow = await db.queryOne('SELECT settings_json FROM tenants WHERE id = ?', [
+    ownerLogin.data.data.user.tenantId,
+  ]);
+  const storedSettings = parseTenantSettings(dbRow.settings_json);
+  assert.ok(isEncryptedSecret(storedSettings.geminiApiKey));
+  assert.notEqual(storedSettings.geminiApiKey, secretKey);
+
+  const saLogin = await req('/auth/login', {
+    method: 'POST',
+    body: { email: 'admin@coachingos.com', password: 'Admin@CoachingOS123!', deviceType: 'android' },
+  });
+  const platTenants = await req('/platform/tenants', { token: saLogin.data.data.accessToken });
+  assert.equal(platTenants.status, 200);
+  assert.equal(platTenants.data.data.every((t) => t.settings_json === undefined), true);
+  assert.equal(JSON.stringify(platTenants.data).includes(secretKey), false);
+
+  // Restore clean state
+  await req('/tenants/current', {
+    method: 'PATCH',
+    token: oToken,
+    body: { clear_gemini_key: true },
+  });
+});
+
+test('Security: Invited student/parent accounts forbid static passwords and require single-use invite token', async () => {
+  const ownerLogin = await req('/auth/login', {
+    method: 'POST',
+    body: { email: 'owner@yuvaacademy.in', password: 'Demo@12345', deviceType: 'android' },
+  });
+  const oToken = ownerLogin.data.data.accessToken;
+
+  const uniq = Date.now().toString().slice(-6);
+  const stuEmail = `invited.student.${uniq}@yuvaacademy.in`;
+  const parEmail = `invited.parent.${uniq}@yuvaacademy.in`;
+
+  const admitRes = await req('/admissions/admit', {
+    method: 'POST',
+    token: oToken,
+    body: {
+      student_name: 'Invited Security Student',
+      student_email: stuEmail,
+      student_phone: '+91-9876500111',
+      parent_name: 'Invited Security Parent',
+      parent_email: parEmail,
+      parent_phone: `+91-9876${uniq}`,
+    },
+  });
+  assert.equal(admitRes.status, 201);
+  assert.equal(admitRes.data.data.studentInviteSent, true);
+  assert.equal(admitRes.data.data.parentInviteSent, true);
+  assert.equal(admitRes.data.data.inviteToken, undefined);
+
+  // Legacy static passwords must NEVER work
+  const staticStu = await req('/auth/login', {
+    method: 'POST',
+    body: { email: stuEmail, password: 'Student@123', deviceType: 'android' },
+  });
+  assert.equal(staticStu.status, 403);
+  assert.equal(staticStu.data.code, 'PASSWORD_SETUP_REQUIRED');
+
+  const staticPar = await req('/auth/login', {
+    method: 'POST',
+    body: { email: parEmail, password: 'Parent@123', deviceType: 'android' },
+  });
+  assert.equal(staticPar.status, 403);
+  assert.equal(staticPar.data.code, 'PASSWORD_SETUP_REQUIRED');
+
+  // Verify DB stores hashed token only & single-use invite activation works once
+  const stuRow = await db.queryOne('SELECT id, must_set_password, invite_token_hash FROM users WHERE email = ?', [
+    stuEmail,
+  ]);
+  assert.equal(stuRow.must_set_password, 1);
+  assert.equal(stuRow.invite_token_hash.length, 64);
+
+  const testRawToken = crypto.randomBytes(24).toString('hex');
+  await db.query('UPDATE users SET invite_token_hash = ? WHERE id = ?', [hashToken(testRawToken), stuRow.id]);
+
+  const acceptOnce = await req('/auth/accept-invite', {
+    method: 'POST',
+    body: { token: testRawToken, newPassword: 'StrongStuPass#2026' },
+  });
+  assert.equal(acceptOnce.status, 200);
+
+  // Single-use: second attempt must fail
+  const acceptTwice = await req('/auth/accept-invite', {
+    method: 'POST',
+    body: { token: testRawToken, newPassword: 'AnotherPass#2026' },
+  });
+  assert.equal(acceptTwice.status, 400);
+  assert.equal(acceptTwice.data.code, 'INVALID_INVITE_TOKEN');
+
+  // Login works with newly activated strong password
+  const activeLogin = await req('/auth/login', {
+    method: 'POST',
+    body: { email: stuEmail, password: 'StrongStuPass#2026', deviceType: 'android' },
+  });
+  assert.equal(activeLogin.status, 200);
+
+  // Cleanup test admitted records
+  await db.query('DELETE FROM students WHERE id = ?', [admitRes.data.data.studentId]);
+  await db.query('DELETE FROM parents WHERE id = ?', [admitRes.data.data.parentId]);
+  await db.query('DELETE FROM users WHERE email IN (?, ?)', [stuEmail, parEmail]);
+});
+
+test('Security: Webhook signature verification, Razorpay webhook, rate limiting, prod env validation and cross-tenant guards', async () => {
+  // 1. Instagram webhook blocks missing & invalid signatures
+  const hookBody = { username: '@attacker', comment_text: 'fee' };
+  const missingSig = await req('/webhooks/instagram/yuva-career-academy', {
+    method: 'POST',
+    body: hookBody,
+  });
+  assert.equal(missingSig.status, 401);
+  assert.equal(missingSig.data.code, 'MISSING_WEBHOOK_SIGNATURE');
+
+  const badSig = await req('/webhooks/instagram/yuva-career-academy', {
+    method: 'POST',
+    headers: { 'X-Hub-Signature-256': 'sha256=deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef' },
+    body: hookBody,
+  });
+  assert.equal(badSig.status, 401);
+  assert.equal(badSig.data.code, 'INVALID_WEBHOOK_SIGNATURE');
+
+  // 2. Razorpay webhook rejects invalid signature
+  const prevRzpWebhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
+  process.env.RAZORPAY_WEBHOOK_SECRET = 'test_rzp_webhook_secret';
+  try {
+    const rzpBad = await req('/webhooks/razorpay', {
+      method: 'POST',
+      headers: { 'X-Razorpay-Signature': '0000111122223333' },
+      body: { event: 'payment.captured' },
+    });
+    assert.equal(rzpBad.status, 401);
+    assert.equal(rzpBad.data.code, 'INVALID_WEBHOOK_SIGNATURE');
+  } finally {
+    process.env.RAZORPAY_WEBHOOK_SECRET = prevRzpWebhookSecret || '';
+  }
+
+  // 3. Cross-tenant access forbidden across fee payments & online tests
+  const apexLogin = await req('/auth/login', {
+    method: 'POST',
+    body: { email: 'owner@apexscience.in', password: 'Demo@12345', deviceType: 'android' },
+  });
+  const apexToken = apexLogin.data.data.accessToken;
+  const ownerLogin = await req('/auth/login', {
+    method: 'POST',
+    body: { email: 'owner@yuvaacademy.in', password: 'Demo@12345', deviceType: 'android' },
+  });
+  const yuvaTests = await req('/tests', { token: ownerLogin.data.data.accessToken });
+  const crossTest = await req(`/tests/${yuvaTests.data.data[0].id}`, { token: apexToken });
+  assert.equal(crossTest.status, 404);
+
+  // 4. Production env validation fails on weak/missing secrets and root DB user
+  assert.throws(
+    () =>
+      env.validateProductionEnv({
+        NODE_ENV: 'production',
+        FRONTEND_URL: 'http://localhost:5173',
+        COOKIE_SECURE: 'false',
+        DATABASE_URL: 'mysql://root:pass@localhost:3306/coachingos_db',
+        JWT_ACCESS_SECRET: 'short',
+      }),
+    /Production environment validation failed/
+  );
+  assert.equal(
+    env.validateProductionEnv({
+      NODE_ENV: 'production',
+      FRONTEND_URL: 'https://app.coachingos.example',
+      COOKIE_SECURE: 'true',
+      DATABASE_URL: 'mysql://coachingos_app:StrongDbPass%2399@127.0.0.1:3306/coachingos_db',
+      JWT_ACCESS_SECRET: 'a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4',
+      JWT_REFRESH_SECRET: 'f9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e0d9c8b7a6',
+      ENCRYPTION_KEY: '9f8e7d6c5b4a3210fedcba9876543210abcd1234ef567890',
+      SUPER_ADMIN_PASSWORD: 'StrongProdAdmin#2026',
+      RAZORPAY_KEY_SECRET: 'live_rzp_secret_abc123',
+    }),
+    true
+  );
+
+  // 5. Public & Webhook rate limiting headers + 429 enforcement
+  assert.ok(missingSig.headers.get('ratelimit-limit'));
+  const prevPublicLimit = process.env.PUBLIC_RATE_LIMIT_MAX;
+  process.env.PUBLIC_RATE_LIMIT_MAX = '2';
+  try {
+    const firstPub = await req('/public/yuva-career-academy/app');
+    const secondPub = await req('/public/yuva-career-academy/app');
+    assert.equal(firstPub.status, 200);
+    assert.ok(firstPub.headers.get('ratelimit-limit'));
+    assert.equal(secondPub.status, 429);
+    assert.equal(secondPub.data.code, 'RATE_LIMITED');
+  } finally {
+    process.env.PUBLIC_RATE_LIMIT_MAX = prevPublicLimit || '100';
+  }
+
+  // 6. Production error handler masks internal SQL errors & stack traces
+  const prevErrEnv = process.env.NODE_ENV;
+  process.env.NODE_ENV = 'production';
+  try {
+    let capturedStatus = null;
+    let capturedBody = null;
+    const mockReq = { method: 'GET', originalUrl: '/api/v1/test-sql-err' };
+    const mockRes = {
+      status(code) {
+        capturedStatus = code;
+        return this;
+      },
+      json(body) {
+        capturedBody = body;
+        return this;
+      },
+    };
+    const sqlErr = Object.assign(new Error('You have an error in your SQL syntax near users'), {
+      sqlMessage: "Unknown column 'secret_col' in 'field list'",
+      errno: 1054,
+      sqlState: '42S22',
+    });
+    errorHandler(sqlErr, mockReq, mockRes, () => {});
+    assert.equal(capturedStatus, 500);
+    assert.equal(capturedBody.code, 'INTERNAL_ERROR');
+    assert.equal(capturedBody.message, 'An unexpected server error occurred.');
+    assert.equal(JSON.stringify(capturedBody).includes('SQL'), false);
+    assert.equal(JSON.stringify(capturedBody).includes('secret_col'), false);
+  } finally {
+    process.env.NODE_ENV = prevErrEnv;
+  }
 });

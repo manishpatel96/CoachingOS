@@ -1,8 +1,10 @@
 const express = require('express');
 const { z } = require('zod');
 const db = require('../../config/database');
+const env = require('../../config/env');
 const AppError = require('../../utils/AppError');
 const asyncHandler = require('../../utils/asyncHandler');
+const { decryptSecret, parseTenantSettings, verifyHmacSha256 } = require('../../utils/crypto');
 const { authenticate } = require('../../middleware/authenticate');
 const { requirePermissions } = require('../../middleware/authorize');
 const { requireTenantContext } = require('../../middleware/tenantContext');
@@ -72,14 +74,57 @@ async function processInstagramComment({ tenantId, tenantSlug, username, postTit
 // ==========================================
 // PUBLIC INSTAGRAM WEBHOOK (/api/v1/webhooks/instagram/:tenantSlug)
 // ==========================================
+webhookRouter.get(
+  '/instagram/:tenantSlug',
+  asyncHandler(async (req, res) => {
+    const mode = req.query['hub.mode'];
+    const token = req.query['hub.verify_token'];
+    const challenge = req.query['hub.challenge'];
+
+    const expectedToken = env.integrations.metaVerifyToken;
+    if (mode === 'subscribe' && expectedToken && token === expectedToken && challenge) {
+      return res.status(200).send(String(challenge));
+    }
+    throw new AppError('Webhook verification failed', 403, 'WEBHOOK_VERIFY_FAILED');
+  })
+);
+
 webhookRouter.post(
   '/instagram/:tenantSlug',
   asyncHandler(async (req, res) => {
-    const tenant = await db.queryOne('SELECT id, slug FROM tenants WHERE slug = ? AND status != ?', [
-      req.params.tenantSlug,
-      'suspended',
-    ]);
+    const tenant = await db.queryOne(
+      'SELECT id, slug, settings_json FROM tenants WHERE slug = ? AND status != ?',
+      [req.params.tenantSlug, 'suspended']
+    );
     if (!tenant) throw new AppError('Institute not found', 404, 'NOT_FOUND');
+
+    const settings = parseTenantSettings(tenant.settings_json);
+    const tenantSecret = decryptSecret(settings.metaAppSecret || '');
+    const webhookSecret = tenantSecret || env.integrations.metaAppSecret;
+    const signatureHeader = req.headers['x-hub-signature-256'];
+    const allowUnsignedDev =
+      !env.isProduction && !webhookSecret && process.env.WEBHOOK_ALLOW_UNSIGNED_DEV === 'true';
+
+    if (!signatureHeader) {
+      if (!allowUnsignedDev) {
+        throw new AppError(
+          'Missing webhook signature (X-Hub-Signature-256)',
+          401,
+          'MISSING_WEBHOOK_SIGNATURE'
+        );
+      }
+    } else {
+      const payloadBuffer = req.rawBody || Buffer.from(JSON.stringify(req.body || {}));
+      const valid = verifyHmacSha256({
+        secret: webhookSecret,
+        rawBody: payloadBuffer,
+        signatureHeader: String(signatureHeader),
+        prefix: 'sha256=',
+      });
+      if (!valid) {
+        throw new AppError('Invalid webhook signature', 401, 'INVALID_WEBHOOK_SIGNATURE');
+      }
+    }
 
     const schema = z.object({
       username: z.string().min(2),

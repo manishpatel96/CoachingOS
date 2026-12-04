@@ -316,7 +316,10 @@ export default function FeesPage() {
                       <td className="py-2.5 pr-3 uppercase">{p.payment_method} {p.transaction_ref ? `• ${p.transaction_ref}` : ''}</td>
                       <td className="py-2.5 pr-3 font-extrabold text-slate-900">{formatINR(p.amount)}</td>
                       <td className="py-2.5 pr-3">
-                        <Badge tone={p.verification_status === 'verified' ? 'emerald' : p.verification_status === 'rejected' ? 'rose' : 'amber'}>{p.verification_status}</Badge>
+                        <div className="flex flex-wrap items-center gap-1">
+                          <Badge tone={p.verification_status === 'verified' ? 'emerald' : p.verification_status === 'rejected' ? 'rose' : 'amber'}>{p.verification_status}</Badge>
+                          {Boolean(p.is_mock) && <Badge tone="amber">Mock Sandbox</Badge>}
+                        </div>
                       </td>
                       <td className="py-2.5 text-right">
                         <Button size="xs" variant="outline" onClick={() => downloadProtectedFile(`/fees/payments/${p.id}/receipt.pdf`, `Receipt-${p.receipt_no}.pdf`)}>

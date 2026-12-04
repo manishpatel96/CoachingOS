@@ -2,79 +2,15 @@ import React, { useState } from 'react';
 import { useNavigate, useLocation, Link } from 'react-router-dom';
 import {
   GraduationCap,
-  ShieldCheck,
-  Building2,
-  UserCheck,
-  BookOpen,
-  IndianRupee,
-  HeartHandshake,
   Sparkles,
   ArrowRight,
   Lock,
+  KeyRound,
 } from 'lucide-react';
 import { useAuth } from '../app/AuthContext';
 import { useToast } from '../components/ui/Toast';
-import { Button, Input, Select, Modal, Badge } from '../components/ui/Primitives';
+import { Button, Input, Select, Modal } from '../components/ui/Primitives';
 import api from '../services/api';
-
-const DEMO_ACCOUNTS = [
-  {
-    role: 'Super Admin',
-    email: 'admin@coachingos.com',
-    pass: 'Admin@CoachingOS123!',
-    desc: 'All institutes & SaaS plans',
-    icon: ShieldCheck,
-    tone: 'bg-purple-50 text-purple-700 border-purple-200 group-hover:bg-purple-600 group-hover:text-white',
-  },
-  {
-    role: 'Institute Owner',
-    email: 'owner@yuvaacademy.in',
-    pass: 'Demo@12345',
-    desc: 'Yuva Career Academy (Full ERP)',
-    icon: Building2,
-    tone: 'bg-blue-50 text-blue-700 border-blue-200 group-hover:bg-blue-600 group-hover:text-white',
-  },
-  {
-    role: 'Teacher',
-    email: 'ria.sharma@yuvaacademy.in',
-    pass: 'Demo@12345',
-    desc: 'Attendance, marks & batches',
-    icon: BookOpen,
-    tone: 'bg-emerald-50 text-emerald-700 border-emerald-200 group-hover:bg-emerald-600 group-hover:text-white',
-  },
-  {
-    role: 'Accountant',
-    email: 'accounts@yuvaacademy.in',
-    pass: 'Demo@12345',
-    desc: 'Fees, UPI verify & receipts',
-    icon: IndianRupee,
-    tone: 'bg-amber-50 text-amber-700 border-amber-200 group-hover:bg-amber-600 group-hover:text-white',
-  },
-  {
-    role: 'Receptionist',
-    email: 'reception@yuvaacademy.in',
-    pass: 'Demo@12345',
-    desc: 'Enquiries, visits & admissions',
-    icon: UserCheck,
-    tone: 'bg-indigo-50 text-indigo-700 border-indigo-200 group-hover:bg-indigo-600 group-hover:text-white',
-  },
-  {
-    role: 'Parent Portal',
-    email: 'parent@yuvaacademy.in',
-    pass: 'Demo@12345',
-    desc: 'Child fees, UPI, rank card PDF',
-    icon: HeartHandshake,
-    tone: 'bg-rose-50 text-rose-700 border-rose-200 group-hover:bg-rose-600 group-hover:text-white',
-  },
-  {
-    role: 'Student Portal',
-    email: 'student@yuvaacademy.in',
-    pass: 'Demo@12345',
-    desc: 'Timetable, assignments & marks',
-    icon: GraduationCap,
-    tone: 'bg-sky-50 text-sky-700 border-sky-200 group-hover:bg-sky-600 group-hover:text-white',
-  },
-];
 
 function getLandingRoute(user) {
   if (user.roles?.includes('super_admin')) return '/platform';
@@ -95,8 +31,8 @@ export default function LoginPage() {
     return getLandingRoute(u);
   };
 
-  const [email, setEmail] = useState('owner@yuvaacademy.in');
-  const [password, setPassword] = useState('Demo@12345');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
   const [registerOpen, setRegisterOpen] = useState(false);
@@ -112,7 +48,9 @@ export default function LoginPage() {
 
   const [forgotOpen, setForgotOpen] = useState(false);
   const [forgotEmail, setForgotEmail] = useState('');
-  const [resetPreviewToken, setResetPreviewToken] = useState('');
+  const [forgotStep, setForgotStep] = useState('request'); // 'request' | 'reset'
+  const [resetToken, setResetToken] = useState('');
+  const [isDevPreviewToken, setIsDevPreviewToken] = useState(false);
   const [newPass, setNewPass] = useState('');
 
   const handleLogin = async (e) => {
@@ -124,21 +62,6 @@ export default function LoginPage() {
       navigate(resolveDestination(u));
     } catch (err) {
       toast(err.response?.data?.message || 'Login failed', 'error');
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const quickLogin = async (demo) => {
-    setEmail(demo.email);
-    setPassword(demo.pass);
-    setSubmitting(true);
-    try {
-      const u = await login(demo.email, demo.pass);
-      toast(`Signed in as ${demo.role}`);
-      navigate(resolveDestination(u));
-    } catch (err) {
-      toast(err.response?.data?.message || 'Quick login failed', 'error');
     } finally {
       setSubmitting(false);
     }
@@ -161,19 +84,30 @@ export default function LoginPage() {
     try {
       const res = await api.post('/auth/forgot-password', { email: forgotEmail });
       toast(res.data.message);
-      if (res.data.previewResetToken) setResetPreviewToken(res.data.previewResetToken);
+      if (import.meta.env.DEV && res.data.previewResetToken) {
+        setResetToken(res.data.previewResetToken);
+        setIsDevPreviewToken(true);
+      } else {
+        setIsDevPreviewToken(false);
+      }
+      setForgotStep('reset');
     } catch (err) {
-      toast(err.response?.data?.message || 'Failed to generate recovery token', 'error');
+      toast(err.response?.data?.message || 'Failed to request password reset', 'error');
     }
   };
 
   const handleReset = async (e) => {
     e.preventDefault();
+    if (newPass.length < 8) {
+      toast('Password must be at least 8 characters.', 'error');
+      return;
+    }
     try {
-      await api.post('/auth/reset-password', { token: resetPreviewToken, newPassword: newPass });
+      await api.post('/auth/reset-password', { token: resetToken.trim(), newPassword: newPass });
       toast('Password updated! You can now sign in.');
       setForgotOpen(false);
-      setResetPreviewToken('');
+      setForgotStep('request');
+      setResetToken('');
       setNewPass('');
     } catch (err) {
       toast(err.response?.data?.message || 'Reset failed', 'error');
@@ -184,7 +118,6 @@ export default function LoginPage() {
     <div className="min-h-screen grid lg:grid-cols-12 bg-slate-50 overflow-hidden">
       {/* Left Brand Showcase */}
       <div className="relative lg:col-span-5 bg-gradient-to-br from-blue-700 via-indigo-800 to-slate-950 text-white p-8 lg:p-12 flex flex-col justify-between overflow-hidden">
-        {/* Ambient Glow Orbs */}
         <div className="absolute -top-24 -left-24 h-72 w-72 rounded-full bg-blue-500/25 blur-3xl animate-float-slow pointer-events-none" />
         <div className="absolute bottom-10 -right-20 h-80 w-80 rounded-full bg-violet-500/20 blur-3xl animate-float-slow pointer-events-none" />
 
@@ -195,7 +128,7 @@ export default function LoginPage() {
             </div>
             <div>
               <span className="text-xl font-extrabold tracking-tight">CoachingOS</span>
-              <div className="text-xs text-blue-200 font-medium">Multi-Tenant SaaS ERP + Parent Automation</div>
+              <div className="text-xs text-blue-200 font-medium">Multi-Tenant SaaS ERP + Online Test Platform</div>
             </div>
           </div>
 
@@ -203,18 +136,18 @@ export default function LoginPage() {
             One Intelligent OS for Every Coaching Institute.
           </h1>
           <p className="mt-4 text-sm text-blue-100/90 leading-relaxed">
-            Manage admissions, parent visits, UPI fees &amp; PDF receipts, daily attendance with absent alerts,
-            rank cards, WhatsApp/SMS notices, and Instagram auto-comments from a single unified platform.
+            Manage admissions, parent visits, UPI fees &amp; PDF receipts, daily attendance,
+            online exams with anti-cheat, rank cards, notices, and workflow automation from one unified platform.
           </p>
 
           <div className="mt-8 grid grid-cols-2 gap-3 text-xs">
             {[
-              'Tenant-Isolated MySQL SaaS',
+              'Tenant-Isolated SaaS ERP',
               '8 Role-Based Portals',
+              'AI MCQ & Online Test Engine',
               'UPI + Razorpay + PDF Receipts',
-              'Rank Cards & Exam Analytics',
-              'One-Click Parent Notices',
-              'Instagram Auto-Reply Leads',
+              'Rank Cards & Analytics',
+              'Parent & Student Portals',
             ].map((item, idx) => (
               <div
                 key={item}
@@ -232,7 +165,7 @@ export default function LoginPage() {
             to="/app/yuva-career-academy"
             className="inline-flex items-center gap-1.5 rounded-xl bg-white/15 border border-white/20 px-3.5 py-2 text-white font-semibold hover:bg-white/25 transition-all hover:scale-[1.02]"
           >
-            White-Label Test App <ArrowRight className="h-3.5 w-3.5" />
+            White-Label Test Portal <ArrowRight className="h-3.5 w-3.5" />
           </Link>
           <Link
             to="/apply/yuva-career-academy"
@@ -243,15 +176,15 @@ export default function LoginPage() {
         </div>
       </div>
 
-      {/* Right Sign-in & Instant Role Demo */}
+      {/* Right Sign-in */}
       <div className="lg:col-span-7 flex items-center justify-center p-6 lg:p-12">
-        <div className="w-full max-w-xl space-y-6 animate-fade-up">
+        <div className="w-full max-w-md space-y-5 animate-fade-up">
           <div className="rounded-3xl bg-white/95 backdrop-blur-md border border-slate-200/80 shadow-xl shadow-slate-200/50 p-6 lg:p-8">
             <div className="flex flex-wrap items-center justify-between gap-2 mb-6">
               <div>
                 <h2 className="text-xl font-extrabold text-slate-900">Sign in to CoachingOS</h2>
                 <p className="text-xs text-slate-500 mt-0.5 flex items-center gap-1">
-                  <Lock className="h-3 w-3 text-emerald-600" /> JWT + HttpOnly Cookie + Bearer Auth
+                  <Lock className="h-3 w-3 text-emerald-600" /> HttpOnly Cookie + CSRF Protected Session
                 </p>
               </div>
               <Button variant="outline" size="sm" onClick={() => setRegisterOpen(true)}>
@@ -263,6 +196,8 @@ export default function LoginPage() {
               <Input
                 label="Email Address"
                 type="email"
+                placeholder="you@institute.in"
+                autoComplete="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 required
@@ -270,6 +205,8 @@ export default function LoginPage() {
               <Input
                 label="Password"
                 type="password"
+                placeholder="Enter your password"
+                autoComplete="current-password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 required
@@ -277,12 +214,22 @@ export default function LoginPage() {
               <div className="flex items-center justify-between text-xs">
                 <button
                   type="button"
-                  onClick={() => setForgotOpen(true)}
+                  onClick={() => {
+                    setForgotStep('request');
+                    setResetToken('');
+                    setIsDevPreviewToken(false);
+                    setForgotOpen(true);
+                  }}
                   className="text-blue-600 font-semibold hover:underline cursor-pointer"
                 >
                   Forgot password?
                 </button>
-                <Badge tone="emerald" pulse>MySQL: coachingos_db</Badge>
+                <Link
+                  to="/activate-account"
+                  className="inline-flex items-center gap-1 text-slate-600 hover:text-blue-700 font-semibold"
+                >
+                  <KeyRound className="h-3 w-3" /> Activate invite
+                </Link>
               </div>
               <Button type="submit" disabled={submitting} size="lg" className="w-full">
                 {submitting ? 'Signing in...' : 'Sign In to Workspace'}
@@ -290,37 +237,13 @@ export default function LoginPage() {
             </form>
           </div>
 
-          {/* 1-Click Role Switcher Cards */}
-          <div className="rounded-3xl bg-white/95 border border-slate-200/80 shadow-md p-5">
-            <div className="flex items-center justify-between mb-3.5">
-              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                1-Click Demo Login (Explore Every Role)
-              </h3>
-              <Badge tone="indigo">Yuva Career Academy</Badge>
+          {import.meta.env.DEV && (
+            <div className="rounded-2xl bg-slate-100 border border-slate-200 px-4 py-3 text-[11px] text-slate-600">
+              Local development environment active. Seed test accounts locally via{' '}
+              <code className="font-mono font-semibold text-slate-800">npm run seed:demo</code> in{' '}
+              <code className="font-mono">backend/</code>.
             </div>
-            <div className="grid sm:grid-cols-2 gap-2.5">
-              {DEMO_ACCOUNTS.map((d) => {
-                const Icon = d.icon;
-                return (
-                  <button
-                    key={d.email}
-                    type="button"
-                    disabled={submitting}
-                    onClick={() => quickLogin(d)}
-                    className="group flex items-center gap-3 rounded-2xl border border-slate-200/90 bg-white p-2.5 text-left transition-all duration-200 hover:-translate-y-0.5 hover:border-blue-300 hover:shadow-md hover:shadow-blue-500/10 cursor-pointer"
-                  >
-                    <div className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border transition-colors duration-200 ${d.tone}`}>
-                      <Icon className="h-4 w-4" />
-                    </div>
-                    <div className="min-w-0">
-                      <div className="text-xs font-bold text-slate-900 group-hover:text-blue-700 transition-colors">{d.role}</div>
-                      <div className="text-[11px] text-slate-500 truncate">{d.desc}</div>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+          )}
         </div>
       </div>
 
@@ -344,7 +267,7 @@ export default function LoginPage() {
               <option value="enterprise">Enterprise</option>
             </Select>
           </div>
-          <Input label="Owner Password (min 6 chars)" type="password" value={regForm.password} onChange={(e) => setRegForm({ ...regForm, password: e.target.value })} required />
+          <Input label="Owner Password (min 8 chars)" type="password" value={regForm.password} onChange={(e) => setRegForm({ ...regForm, password: e.target.value })} required />
           <div className="flex justify-end gap-2 pt-2">
             <Button type="button" variant="secondary" onClick={() => setRegisterOpen(false)}>Cancel</Button>
             <Button type="submit">Create Institute Account</Button>
@@ -353,18 +276,40 @@ export default function LoginPage() {
       </Modal>
 
       {/* Account Recovery Modal */}
-      <Modal open={forgotOpen} onClose={() => setForgotOpen(false)} title="Account Recovery" subtitle="Generate a password reset token for your CoachingOS account" size="sm">
-        {!resetPreviewToken ? (
+      <Modal open={forgotOpen} onClose={() => setForgotOpen(false)} title="Account Recovery" subtitle="Reset your CoachingOS password cleanly" size="sm">
+        {forgotStep === 'request' ? (
           <form onSubmit={handleForgot} className="space-y-4">
             <Input label="Registered Email" type="email" value={forgotEmail} onChange={(e) => setForgotEmail(e.target.value)} required />
-            <Button type="submit" className="w-full">Request Reset Token</Button>
+            <Button type="submit" className="w-full">Send Recovery Instructions</Button>
+            <button
+              type="button"
+              onClick={() => setForgotStep('reset')}
+              className="w-full text-center text-xs text-blue-600 hover:underline cursor-pointer"
+            >
+              Already have a reset token? Enter it manually
+            </button>
           </form>
         ) : (
           <form onSubmit={handleReset} className="space-y-4">
-            <div className="rounded-xl bg-blue-50 border border-blue-200 p-3 text-xs text-blue-800 break-all">
-              Dev Recovery Token: <span className="font-mono font-semibold">{resetPreviewToken}</span>
-            </div>
-            <Input label="New Password" type="password" value={newPass} onChange={(e) => setNewPass(e.target.value)} required />
+            {isDevPreviewToken && resetToken && (
+              <div className="rounded-xl bg-blue-50 border border-blue-200 p-3 text-xs text-blue-800 break-all">
+                Dev Recovery Token: <span className="font-mono font-semibold">{resetToken}</span>
+              </div>
+            )}
+            <Input
+              label="Recovery Token"
+              placeholder="Paste the reset token sent to your email"
+              value={resetToken}
+              onChange={(e) => setResetToken(e.target.value)}
+              required
+            />
+            <Input
+              label="New Password (min 8 chars)"
+              type="password"
+              value={newPass}
+              onChange={(e) => setNewPass(e.target.value)}
+              required
+            />
             <Button type="submit" className="w-full">Reset Password</Button>
           </form>
         )}

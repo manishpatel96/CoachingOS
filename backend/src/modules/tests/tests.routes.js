@@ -6,6 +6,8 @@ const asyncHandler = require('../../utils/asyncHandler');
 const { generateMcqQuestions } = require('./aiGenerator');
 const { streamOnlineTestMarksheetPdf } = require('../../utils/pdfGenerator');
 const { optionalId } = require('../../utils/validators');
+const { decryptSecret, parseTenantSettings } = require('../../utils/crypto');
+const { getSandboxMessageStatus } = require('../../services/messagingService');
 const { authenticate } = require('../../middleware/authenticate');
 const { requirePermissions } = require('../../middleware/authorize');
 const { requireTenantContext } = require('../../middleware/tenantContext');
@@ -144,15 +146,16 @@ async function finalizeAttempt(tx, tenantId, attemptId, finalStatus = 'submitted
 
     if (stInfo) {
       const msg = `Online Test Result: ${stInfo.student_name} (${stInfo.enrollment_id}) scored ${updated.score}/${updated.max_score} (${updated.percentage}%) and achieved Rank #${updated.rank_in_test} in "${test.title}".`;
+      const msgStatus = getSandboxMessageStatus();
       await tx.query(
         `INSERT INTO whatsapp_queue (tenant_id, student_id, parent_phone, parent_name, message_type, payload_text, status, provider_ref, sent_at)
-         VALUES (?, ?, ?, ?, 'test_result', ?, 'sent', ?, NOW())`,
-        [tenantId, attempt.student_id, stInfo.parent_phone || '', stInfo.parent_name || 'Parent', msg, `WA-TEST-${attemptId}`]
+         VALUES (?, ?, ?, ?, 'test_result', ?, ?, ?, ${msgStatus === 'sent' ? 'NOW()' : 'NULL'})`,
+        [tenantId, attempt.student_id, stInfo.parent_phone || '', stInfo.parent_name || 'Parent', msg, msgStatus, `WA-TEST-${attemptId}`]
       );
       await tx.query(
         `INSERT INTO communication_logs (tenant_id, recipient_type, recipient_id, recipient_name, recipient_phone, channel, direction, subject, message, status)
-         VALUES (?, 'parent', ?, ?, ?, 'whatsapp', 'outbound', ?, ?, 'delivered')`,
-        [tenantId, stInfo.parent_id || null, stInfo.parent_name || stInfo.student_name, stInfo.parent_phone || '', `Test Result: ${test.title}`, msg]
+         VALUES (?, 'parent', ?, ?, ?, 'whatsapp', 'outbound', ?, ?, ?)`,
+        [tenantId, stInfo.parent_id || null, stInfo.parent_name || stInfo.student_name, stInfo.parent_phone || '', `Test Result: ${test.title}`, msg, msgStatus]
       );
       if (stInfo.parent_user_id) {
         await tx.query(
@@ -262,9 +265,7 @@ router.post(
     const body = schema.parse(req.body);
 
     const tenant = await db.queryOne('SELECT settings_json FROM tenants WHERE id = ?', [req.tenantId]);
-    const settings = typeof tenant?.settings_json === 'string'
-      ? JSON.parse(tenant.settings_json || '{}')
-      : tenant?.settings_json || {};
+    const settings = parseTenantSettings(tenant?.settings_json);
 
     const aiRes = await generateMcqQuestions({
       subject: body.subject,
@@ -274,7 +275,7 @@ router.post(
       marks: body.marks,
       negativeMarks: body.negative_marks,
       customPrompt: body.custom_prompt,
-      apiKeyOverride: settings.geminiApiKey || '',
+      apiKeyOverride: decryptSecret(settings.geminiApiKey || ''),
     });
 
     const savedQuestions = [];

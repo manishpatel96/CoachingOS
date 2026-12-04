@@ -6,6 +6,7 @@ const morgan = require('morgan');
 const rateLimit = require('express-rate-limit');
 const env = require('./config/env');
 const db = require('./config/database');
+const AppError = require('./utils/AppError');
 const { csrfProtect } = require('./middleware/csrfProtect');
 const errorHandler = require('./middleware/errorHandler');
 
@@ -16,7 +17,7 @@ const rolesRoutes = require('./modules/roles/roles.routes');
 const instituteRoutes = require('./modules/institute/institute.routes');
 const { admissionsRouter, publicAdmissionsRouter } = require('./modules/admissions/admissions.routes');
 const { studentsRouter, portalRouter } = require('./modules/students/students.routes');
-const feesRoutes = require('./modules/fees/fees.routes');
+const { feesRouter, feesWebhookRouter } = require('./modules/fees/fees.routes');
 const attendanceRoutes = require('./modules/attendance/attendance.routes');
 const examsRoutes = require('./modules/exams/exams.routes');
 const communicationRoutes = require('./modules/communication/communication.routes');
@@ -26,25 +27,79 @@ const testsRoutes = require('./modules/tests/tests.routes');
 
 const app = express();
 
+// Trust Nginx / load-balancer X-Forwarded-For headers in production
+app.set('trust proxy', 1);
+
 app.use(helmet());
 app.use(
   cors({
-    origin: [env.frontendUrl, 'http://localhost:5173', 'http://127.0.0.1:5173'],
+    origin(origin, callback) {
+      // Allow server-to-server, mobile apps, or curl without Origin header
+      if (!origin) return callback(null, true);
+      const allowedOrigins = env.getCorsOrigins();
+      if (allowedOrigins.includes(origin)) {
+        return callback(null, true);
+      }
+      return callback(new AppError('Origin not allowed by CORS', 403, 'CORS_FORBIDDEN'));
+    },
     credentials: true,
   })
 );
-app.use(express.json({ limit: '2mb' }));
+
+app.use(
+  express.json({
+    limit: '2mb',
+    verify: (req, _res, buf) => {
+      if (req.originalUrl && req.originalUrl.startsWith('/api/v1/webhooks')) {
+        req.rawBody = Buffer.from(buf);
+      }
+    },
+  })
+);
 app.use(cookieParser());
-if (env.nodeEnv !== 'test') {
-  app.use(morgan('dev'));
+if (!env.isTest) {
+  app.use(morgan(env.isProduction ? 'combined' : 'dev'));
 }
+
+const rateLimitMessage = {
+  success: false,
+  code: 'RATE_LIMITED',
+  message: 'Too many requests. Please try again later.',
+};
 
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 120,
+  max: () => Number(process.env.AUTH_RATE_LIMIT_MAX || (env.isProduction ? 40 : 120)),
   standardHeaders: true,
   legacyHeaders: false,
+  message: rateLimitMessage,
 });
+
+const publicLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: () => Number(process.env.PUBLIC_RATE_LIMIT_MAX || 100),
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: rateLimitMessage,
+});
+
+const webhookLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: () => Number(process.env.WEBHOOK_RATE_LIMIT_MAX || 60),
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: rateLimitMessage,
+});
+
+const globalApiLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: () => Number(process.env.API_RATE_LIMIT_MAX || 600),
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: rateLimitMessage,
+});
+
+app.use('/api/v1', globalApiLimiter);
 
 // Health Check
 app.get('/api/v1/health', async (_req, res) => {
@@ -62,15 +117,15 @@ app.get('/api/v1/health', async (_req, res) => {
       success: false,
       service: 'CoachingOS API',
       status: 'unhealthy',
-      database: err.message,
+      database: env.isProduction ? 'unavailable' : err.message,
     });
   }
 });
 
-// Public Routes (before CSRF cookie gate)
+// Public & Webhook Routes (rate-limited, before CSRF cookie gate)
 app.use('/api/v1/auth', authLimiter, authRoutes);
-app.use('/api/v1/public', publicAdmissionsRouter);
-app.use('/api/v1/webhooks', webhookRouter);
+app.use('/api/v1/public', publicLimiter, publicAdmissionsRouter);
+app.use('/api/v1/webhooks', webhookLimiter, feesWebhookRouter, webhookRouter);
 
 // CSRF protection for authenticated cookie-based mutations
 app.use('/api/v1', csrfProtect);
@@ -84,7 +139,7 @@ app.use('/api/v1/institute', instituteRoutes);
 app.use('/api/v1/admissions', admissionsRouter);
 app.use('/api/v1/students', studentsRouter);
 app.use('/api/v1/portal', portalRouter);
-app.use('/api/v1/fees', feesRoutes);
+app.use('/api/v1/fees', feesRouter);
 app.use('/api/v1/attendance', attendanceRoutes);
 app.use('/api/v1/exams', examsRoutes);
 app.use('/api/v1/communication', communicationRoutes);

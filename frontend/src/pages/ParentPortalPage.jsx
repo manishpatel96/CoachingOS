@@ -77,9 +77,13 @@ export default function ParentPortalPage() {
         amount: Number(payAmount),
         payment_method: instantDemo ? 'razorpay' : 'upi',
         transaction_ref: utrRef || `RZP${Date.now().toString().slice(-8)}`,
-        instant_razorpay_demo: instantDemo,
+        instant_razorpay_demo: Boolean(import.meta.env.DEV && instantDemo),
       });
-      toast(instantDemo ? `Instant Payment Verified! Receipt ${res.data.data.receiptNo}` : 'UPI UTR Submitted for Accountant Verification!');
+      toast(
+        res.data.data.isMock
+          ? `Mock Sandbox Payment recorded (Dev Mode)! Receipt ${res.data.data.receiptNo}`
+          : 'UPI UTR Submitted for Accountant Verification!'
+      );
       setPayOpen(false);
       loadPortal(activeStudentId);
     } catch (err) {
@@ -278,8 +282,14 @@ export default function ParentPortalPage() {
           )}
           <Input label="Enter UPI Transaction UTR Reference" value={utrRef} onChange={(e) => setUtrRef(e.target.value)} />
           <div className="grid grid-cols-1 gap-2">
-            <Button onClick={() => submitUpiPayment(true)} variant="emerald"><CheckCircle2 className="h-4 w-4" /> Instant Pay via Razorpay Demo</Button>
-            <Button onClick={() => submitUpiPayment(false)} variant="secondary">Submit UTR for Accountant Verification</Button>
+            {import.meta.env.DEV && upiIntent?.allowDemoPayment && (
+              <Button onClick={() => submitUpiPayment(true)} variant="amber">
+                <CheckCircle2 className="h-4 w-4" /> Mock Sandbox Pay (Local Dev Only)
+              </Button>
+            )}
+            <Button onClick={() => submitUpiPayment(false)} variant="primary">
+              Submit UTR for Accountant Verification
+            </Button>
           </div>
         </div>
       </Modal>

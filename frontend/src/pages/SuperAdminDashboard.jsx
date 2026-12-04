@@ -112,10 +112,21 @@ export default function SuperAdminDashboard() {
     loadData();
   };
 
-  const markInvoicePaid = async (id) => {
-    await api.patch(`/platform/invoices/${id}/pay`, {});
-    toast('Invoice marked paid!');
-    loadData();
+  const [verifyInv, setVerifyInv] = useState(null);
+  const [verifyForm, setVerifyForm] = useState({ payment_ref: '', payment_method: 'bank_transfer' });
+
+  const markInvoicePaid = async (e) => {
+    e.preventDefault();
+    if (!verifyInv) return;
+    try {
+      await api.patch(`/platform/invoices/${verifyInv.id}/pay`, verifyForm);
+      toast('Invoice verified and marked paid!');
+      setVerifyInv(null);
+      setVerifyForm({ payment_ref: '', payment_method: 'bank_transfer' });
+      loadData();
+    } catch (err) {
+      toast(err.response?.data?.message || 'Verification failed', 'error');
+    }
   };
 
   const createInvoice = async (e) => {
@@ -293,11 +304,25 @@ export default function SuperAdminDashboard() {
                       <td className="py-2.5 pr-3 font-semibold text-slate-900">{inv.tenant_name}</td>
                       <td className="py-2.5 pr-3">{inv.title}</td>
                       <td className="py-2.5 pr-3 font-extrabold text-slate-900">{formatINR(inv.amount)}</td>
-                      <td className="py-2.5 pr-3"><Badge tone={inv.status === 'paid' ? 'emerald' : 'amber'}>{inv.status}</Badge></td>
+                      <td className="py-2.5 pr-3">
+                        <Badge tone={inv.status === 'paid' ? 'emerald' : inv.status === 'pending_verification' ? 'blue' : 'amber'}>
+                          {inv.status}
+                        </Badge>
+                      </td>
                       <td className="py-2.5 text-right">
                         {inv.status !== 'paid' ? (
-                          <Button size="xs" variant="emerald" onClick={() => markInvoicePaid(inv.id)}>
-                            <CheckCircle2 className="h-3.5 w-3.5" /> Mark Paid
+                          <Button
+                            size="xs"
+                            variant="emerald"
+                            onClick={() => {
+                              setVerifyInv(inv);
+                              setVerifyForm({
+                                payment_ref: inv.payment_ref || '',
+                                payment_method: inv.payment_method || 'bank_transfer',
+                              });
+                            }}
+                          >
+                            <CheckCircle2 className="h-3.5 w-3.5" /> Verify Paid
                           </Button>
                         ) : (
                           <span className="text-[11px] text-slate-400">{inv.payment_ref}</span>
@@ -402,6 +427,38 @@ export default function SuperAdminDashboard() {
           <Input label="Amount (INR)" type="number" value={invForm.amount} onChange={(e) => setInvForm({ ...invForm, amount: e.target.value })} required />
           <Input label="Due Date" type="date" value={invForm.due_date} onChange={(e) => setInvForm({ ...invForm, due_date: e.target.value })} required />
           <Button type="submit" className="w-full">Create Invoice</Button>
+        </form>
+      </Modal>
+
+      <Modal
+        open={Boolean(verifyInv)}
+        onClose={() => setVerifyInv(null)}
+        title="Verify SaaS Invoice Payment"
+        subtitle={verifyInv ? `${verifyInv.invoice_no} • ${verifyInv.tenant_name}` : ''}
+        size="sm"
+      >
+        <form onSubmit={markInvoicePaid} className="space-y-3">
+          <Select
+            label="Payment Method"
+            value={verifyForm.payment_method}
+            onChange={(e) => setVerifyForm({ ...verifyForm, payment_method: e.target.value })}
+          >
+            <option value="bank_transfer">Bank Transfer / NEFT / IMPS</option>
+            <option value="upi">Verified UPI</option>
+            <option value="razorpay">Razorpay Settlement</option>
+            <option value="cheque">Cheque</option>
+          </Select>
+          <Input
+            label="Verified Transaction / UTR Reference *"
+            placeholder="Min 6 characters"
+            value={verifyForm.payment_ref}
+            onChange={(e) => setVerifyForm({ ...verifyForm, payment_ref: e.target.value })}
+            required
+          />
+          <div className="flex justify-end gap-2 pt-1">
+            <Button type="button" variant="secondary" onClick={() => setVerifyInv(null)}>Cancel</Button>
+            <Button type="submit" variant="emerald">Confirm Verified Payment</Button>
+          </div>
         </form>
       </Modal>
     </div>

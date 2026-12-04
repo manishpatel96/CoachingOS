@@ -1,5 +1,17 @@
+const fs = require('fs');
 const mysql = require('mysql2/promise');
 const env = require('./env');
+
+function buildSslConfig() {
+  if (!env.db.ssl) return undefined;
+  const ssl = {
+    rejectUnauthorized: env.db.sslRejectUnauthorized,
+  };
+  if (env.db.sslCaPath) {
+    ssl.ca = fs.readFileSync(env.db.sslCaPath, 'utf8');
+  }
+  return ssl;
+}
 
 const pool = mysql.createPool({
   host: env.db.host,
@@ -11,8 +23,11 @@ const pool = mysql.createPool({
   connectionLimit: 15,
   queueLimit: 0,
   connectTimeout: 5000,
+  enableKeepAlive: true,
+  keepAliveInitialDelay: 10000,
   timezone: '+00:00',
   decimalNumbers: true,
+  ssl: buildSslConfig(),
 });
 
 async function query(sql, params = []) {
@@ -61,4 +76,5 @@ module.exports = {
   queryOne,
   withTransaction,
   checkHealth,
+  buildSslConfig,
 };

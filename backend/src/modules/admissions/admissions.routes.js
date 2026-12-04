@@ -1,9 +1,13 @@
 const express = require('express');
+const crypto = require('crypto');
 const { z } = require('zod');
 const db = require('../../config/database');
 const AppError = require('../../utils/AppError');
 const asyncHandler = require('../../utils/asyncHandler');
 const { hashPassword } = require('../../utils/password');
+const { hashToken } = require('../../utils/jwt');
+const { parseTenantSettings } = require('../../utils/crypto');
+const { sendAccountInvite, getSandboxMessageStatus } = require('../../services/messagingService');
 const { recordAuditLog } = require('../../utils/audit');
 const { optionalId } = require('../../utils/validators');
 const { authenticate } = require('../../middleware/authenticate');
@@ -12,6 +16,39 @@ const { requireTenantContext } = require('../../middleware/tenantContext');
 
 const router = express.Router();
 const publicAdmissionsRouter = express.Router();
+
+async function provisionInvitedUser(tx, { tenantId, branchId, name, email, phone, designation, roleSlug }) {
+  const emailLower = email.trim().toLowerCase();
+  const existingU = await tx.queryOne('SELECT id FROM users WHERE email = ?', [emailLower]);
+  if (existingU) {
+    return { userId: existingU.id, invited: false, email: emailLower };
+  }
+
+  const role = await tx.queryOne('SELECT id FROM roles WHERE tenant_id = ? AND slug = ?', [
+    tenantId,
+    roleSlug,
+  ]);
+  if (!role) return { userId: null, invited: false, email: emailLower };
+
+  // Never assign a static default password: set unguessable random hash + 48h hashed invite token
+  const randomPasswordHash = await hashPassword(crypto.randomBytes(32).toString('hex'));
+  const rawInviteToken = crypto.randomBytes(24).toString('hex');
+  const inviteTokenHash = hashToken(rawInviteToken);
+  const expiresAt = new Date(Date.now() + 48 * 60 * 60 * 1000);
+
+  const uRes = await tx.query(
+    `INSERT INTO users (tenant_id, branch_id, name, email, phone, password_hash, designation, status, must_set_password, invite_token_hash, invite_token_expires_at, invited_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, NOW())`,
+    [tenantId, branchId, name, emailLower, phone || null, randomPasswordHash, designation, inviteTokenHash, expiresAt]
+  );
+
+  await tx.query('INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)', [
+    uRes.insertId,
+    role.id,
+  ]);
+
+  return { userId: uRes.insertId, invited: true, email: emailLower };
+}
 
 // Helper to admit a student + create parent + portal logins + fee account + installments
 async function performAdmission({
@@ -52,43 +89,33 @@ async function performAdmission({
   }
   if (!finalBranchId) throw new AppError('No branch configured for institute', 400, 'NO_BRANCH');
 
-  const settings = typeof tenant.settings_json === 'string'
-    ? JSON.parse(tenant.settings_json || '{}')
-    : tenant.settings_json || {};
+  const settings = parseTenantSettings(tenant.settings_json);
   const prefix = settings.enrollmentPrefix || tenant.slug.slice(0, 3).toUpperCase();
 
-  return db.withTransaction(async (tx) => {
+  let studentInvite = null;
+  let parentInvite = null;
+
+  const outcome = await db.withTransaction(async (tx) => {
     const countRow = await tx.queryOne('SELECT COUNT(*) AS cnt FROM students WHERE tenant_id = ?', [
       tenantId,
     ]);
     const seq = Number(countRow?.cnt || 0) + 1;
     const enrollmentId = `${prefix}-${new Date().getFullYear()}-${String(seq).padStart(4, '0')}-${Math.floor(10 + Math.random() * 89)}`;
 
-    // Create optional student portal user if email provided and unused
+    // Create optional student portal user with secure single-use invitation token
     let studentUserId = null;
     if (studentEmail) {
-      const existingU = await tx.queryOne('SELECT id FROM users WHERE email = ?', [
-        studentEmail.trim().toLowerCase(),
-      ]);
-      if (!existingU) {
-        const sRole = await tx.queryOne(
-          "SELECT id FROM roles WHERE tenant_id = ? AND slug = 'student'",
-          [tenantId]
-        );
-        if (sRole) {
-          const passHash = await hashPassword('Student@123');
-          const uRes = await tx.query(
-            `INSERT INTO users (tenant_id, branch_id, name, email, phone, password_hash, designation, status)
-             VALUES (?, ?, ?, ?, ?, ?, 'Student', 'active')`,
-            [tenantId, finalBranchId, studentName, studentEmail.trim().toLowerCase(), studentPhone, passHash]
-          );
-          studentUserId = uRes.insertId;
-          await tx.query('INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)', [
-            studentUserId,
-            sRole.id,
-          ]);
-        }
-      }
+      const sProvision = await provisionInvitedUser(tx, {
+        tenantId,
+        branchId: finalBranchId,
+        name: studentName,
+        email: studentEmail,
+        phone: studentPhone,
+        designation: 'Student',
+        roleSlug: 'student',
+      });
+      studentUserId = sProvision.userId;
+      if (sProvision.invited) studentInvite = { email: sProvision.email, name: studentName };
     }
 
     const stRes = await tx.query(
@@ -113,7 +140,7 @@ async function performAdmission({
     );
     const studentId = stRes.insertId;
 
-    // Parent record + optional parent portal user
+    // Parent record + optional parent portal user with secure invitation token
     let parentRow = await tx.queryOne(
       'SELECT id, user_id FROM parents WHERE tenant_id = ? AND phone = ?',
       [tenantId, parentPhone]
@@ -122,30 +149,17 @@ async function performAdmission({
     if (!parentId) {
       let parentUserId = null;
       if (parentEmail) {
-        const existingPu = await tx.queryOne('SELECT id FROM users WHERE email = ?', [
-          parentEmail.trim().toLowerCase(),
-        ]);
-        if (existingPu) {
-          parentUserId = existingPu.id;
-        } else {
-          const pRole = await tx.queryOne(
-            "SELECT id FROM roles WHERE tenant_id = ? AND slug = 'parent'",
-            [tenantId]
-          );
-          if (pRole) {
-            const pHash = await hashPassword('Parent@123');
-            const puRes = await tx.query(
-              `INSERT INTO users (tenant_id, branch_id, name, email, phone, password_hash, designation, status)
-               VALUES (?, ?, ?, ?, ?, ?, 'Parent', 'active')`,
-              [tenantId, finalBranchId, parentName, parentEmail.trim().toLowerCase(), parentPhone, pHash]
-            );
-            parentUserId = puRes.insertId;
-            await tx.query('INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)', [
-              parentUserId,
-              pRole.id,
-            ]);
-          }
-        }
+        const pProvision = await provisionInvitedUser(tx, {
+          tenantId,
+          branchId: finalBranchId,
+          name: parentName,
+          email: parentEmail,
+          phone: parentPhone,
+          designation: 'Parent',
+          roleSlug: 'parent',
+        });
+        parentUserId = pProvision.userId;
+        if (pProvision.invited) parentInvite = { email: pProvision.email, name: parentName };
       }
       const pRes = await tx.query(
         `INSERT INTO parents (tenant_id, user_id, name, phone, email, address, whatsapp_opt_in)
@@ -215,22 +229,48 @@ async function performAdmission({
       ]);
     }
 
-    // Log automated welcome WhatsApp notification
+    // Log welcome WhatsApp notification
     await tx.query(
       `INSERT INTO communication_logs (tenant_id, recipient_type, recipient_id, recipient_name, recipient_phone, channel, direction, subject, message, status, created_by)
-       VALUES (?, 'parent', ?, ?, ?, 'whatsapp', 'outbound', 'Admission Confirmation', ?, 'sent', ?)`,
+       VALUES (?, 'parent', ?, ?, ?, 'whatsapp', 'outbound', 'Admission Confirmation', ?, ?, ?)`,
       [
         tenantId,
         parentId,
         parentName,
         parentPhone,
         `Welcome to ${tenant.name}! Admission confirmed for ${studentName}. Enrollment ID: ${enrollmentId}.`,
+        getSandboxMessageStatus(),
         actorUserId,
       ]
     );
 
-    return { studentId, parentId, enrollmentId };
+    return {
+      studentId,
+      parentId,
+      enrollmentId,
+      studentInviteSent: Boolean(studentInvite),
+      parentInviteSent: Boolean(parentInvite),
+    };
   });
+
+  if (studentInvite) {
+    await sendAccountInvite({
+      to: studentInvite.email,
+      name: studentInvite.name,
+      roleLabel: 'Student',
+      instituteName: tenant.name,
+    });
+  }
+  if (parentInvite) {
+    await sendAccountInvite({
+      to: parentInvite.email,
+      name: parentInvite.name,
+      roleLabel: 'Parent',
+      instituteName: tenant.name,
+    });
+  }
+
+  return outcome;
 }
 
 // ==========================================
@@ -545,8 +585,8 @@ publicAdmissionsRouter.post(
     // Trigger welcome automation log
     await db.query(
       `INSERT INTO communication_logs (tenant_id, recipient_type, recipient_id, recipient_name, recipient_phone, channel, direction, subject, message, status)
-       VALUES (?, 'enquiry', ?, ?, ?, 'whatsapp', 'outbound', 'Website Enquiry Auto-Reply', ?, 'sent')`,
-      [tenant.id, r.insertId, body.student_name, body.phone, `Thank you ${body.student_name} for enquiring at ${tenant.name}! Our counselor will reach out shortly.`]
+       VALUES (?, 'enquiry', ?, ?, ?, 'whatsapp', 'outbound', 'Website Enquiry Auto-Reply', ?, ?)`,
+      [tenant.id, r.insertId, body.student_name, body.phone, `Thank you ${body.student_name} for enquiring at ${tenant.name}! Our counselor will reach out shortly.`, getSandboxMessageStatus()]
     );
 
     res.status(201).json({ success: true, data: { enquiryId: r.insertId, message: 'Enquiry submitted successfully' } });

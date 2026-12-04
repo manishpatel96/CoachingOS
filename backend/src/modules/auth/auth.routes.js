@@ -9,7 +9,8 @@ const { hashPassword, verifyPassword } = require('../../utils/password');
 const { signAccessToken, generateRefreshTokenValue, hashToken } = require('../../utils/jwt');
 const { recordAuditLog } = require('../../utils/audit');
 const { authenticate, loadUserAuthContext } = require('../../middleware/authenticate');
-const { issueCsrfCookie } = require('../../middleware/csrfProtect');
+const { issueCsrfCookie, csrfProtect } = require('../../middleware/csrfProtect');
+const { sendPasswordResetEmail } = require('../../services/messagingService');
 const { provisionTenantRoles } = require('../roles/rbacBootstrap');
 
 const router = express.Router();
@@ -84,12 +85,21 @@ router.post(
   '/login',
   asyncHandler(async (req, res) => {
     const body = loginSchema.parse(req.body);
-    const userRow = await db.queryOne('SELECT id, password_hash, status, tenant_id FROM users WHERE email = ?', [
-      body.email.trim().toLowerCase(),
-    ]);
+    const userRow = await db.queryOne(
+      'SELECT id, password_hash, status, tenant_id, must_set_password FROM users WHERE email = ?',
+      [body.email.trim().toLowerCase()]
+    );
 
     if (!userRow) {
       throw new AppError('Invalid email or password', 401, 'INVALID_CREDENTIALS');
+    }
+
+    if (userRow.must_set_password) {
+      throw new AppError(
+        'Please set your password using your invitation link before signing in.',
+        403,
+        'PASSWORD_SETUP_REQUIRED'
+      );
     }
 
     const ok = await verifyPassword(body.password, userRow.password_hash);
@@ -125,14 +135,19 @@ router.post(
       ipAddress: req.ip,
     });
 
+    const responseData =
+      body.deviceType === 'web'
+        ? { user: authUser, csrfToken: tokens.csrfToken }
+        : {
+            user: authUser,
+            accessToken: tokens.accessToken,
+            refreshToken: tokens.refreshToken,
+            csrfToken: tokens.csrfToken,
+          };
+
     res.json({
       success: true,
-      data: {
-        user: authUser,
-        accessToken: tokens.accessToken,
-        refreshToken: tokens.refreshToken,
-        csrfToken: tokens.csrfToken,
-      },
+      data: responseData,
     });
   })
 );
@@ -140,6 +155,7 @@ router.post(
 // POST /api/v1/auth/refresh (with concurrency grace window + reuse revocation)
 router.post(
   '/refresh',
+  csrfProtect,
   asyncHandler(async (req, res) => {
     const rawRefresh = req.cookies?.coachingos_refresh || req.body?.refreshToken;
     const deviceType = req.body?.deviceType || (req.cookies?.coachingos_refresh ? 'web' : 'android');
@@ -180,7 +196,7 @@ router.post(
         }
         return res.json({
           success: true,
-          data: { accessToken, user: authUser },
+          data: deviceType === 'web' ? { user: authUser } : { accessToken, user: authUser },
         });
       }
 
@@ -234,14 +250,14 @@ router.post(
       csrfToken = setAuthCookies(res, accessToken, newRefresh);
     }
 
+    const refreshData =
+      deviceType === 'web'
+        ? { user: authUser, csrfToken }
+        : { user: authUser, accessToken, refreshToken: newRefresh, csrfToken };
+
     res.json({
       success: true,
-      data: {
-        user: authUser,
-        accessToken,
-        refreshToken: newRefresh,
-        csrfToken,
-      },
+      data: refreshData,
     });
   })
 );
@@ -249,6 +265,7 @@ router.post(
 // POST /api/v1/auth/logout
 router.post(
   '/logout',
+  csrfProtect,
   asyncHandler(async (req, res) => {
     const rawRefresh = req.cookies?.coachingos_refresh || req.body?.refreshToken;
     if (rawRefresh) {
@@ -377,8 +394,6 @@ router.post(
       success: true,
       data: {
         user: authUser,
-        accessToken: tokens.accessToken,
-        refreshToken: tokens.refreshToken,
         csrfToken: tokens.csrfToken,
       },
     });
@@ -401,12 +416,15 @@ router.post(
         'UPDATE users SET reset_token_hash = ?, reset_token_expires_at = ? WHERE id = ?',
         [resetHash, expiresAt, user.id]
       );
+      await sendPasswordResetEmail({ to: user.email });
     }
 
     res.json({
       success: true,
-      message: 'If this email exists, a password recovery token has been generated.',
-      ...(env.nodeEnv === 'development' && previewResetToken ? { previewResetToken } : {}),
+      message: 'If this email exists, password recovery instructions have been dispatched.',
+      ...(env.nodeEnv === 'development' && !env.isProduction && previewResetToken
+        ? { previewResetToken }
+        : {}),
     });
   })
 );
@@ -417,7 +435,7 @@ router.post(
   asyncHandler(async (req, res) => {
     const schema = z.object({
       token: z.string().min(10),
-      newPassword: z.string().min(6),
+      newPassword: z.string().min(8, 'Password must be at least 8 characters'),
     });
     const { token, newPassword } = schema.parse(req.body);
     const tokenHash = hashToken(token);
@@ -432,7 +450,7 @@ router.post(
 
     const passHash = await hashPassword(newPassword);
     await db.query(
-      'UPDATE users SET password_hash = ?, reset_token_hash = NULL, reset_token_expires_at = NULL WHERE id = ?',
+      'UPDATE users SET password_hash = ?, must_set_password = 0, reset_token_hash = NULL, reset_token_expires_at = NULL WHERE id = ?',
       [passHash, user.id]
     );
     await db.query('UPDATE refresh_tokens SET revoked_at = NOW() WHERE user_id = ? AND revoked_at IS NULL', [
@@ -440,6 +458,58 @@ router.post(
     ]);
 
     res.json({ success: true, message: 'Password updated cleanly. Please sign in.' });
+  })
+);
+
+// POST /api/v1/auth/accept-invite (Single-use account setup token)
+router.post(
+  '/accept-invite',
+  asyncHandler(async (req, res) => {
+    const schema = z.object({
+      token: z.string().min(16),
+      newPassword: z.string().min(8, 'Password must be at least 8 characters'),
+    });
+    const { token, newPassword } = schema.parse(req.body);
+    const tokenHash = hashToken(token.trim());
+
+    const user = await db.queryOne(
+      "SELECT id, email, status FROM users WHERE invite_token_hash = ? AND invite_token_expires_at > NOW() AND status = 'active'",
+      [tokenHash]
+    );
+    if (!user) {
+      throw new AppError('Invalid, expired, or already used invitation token', 400, 'INVALID_INVITE_TOKEN');
+    }
+
+    const passHash = await hashPassword(newPassword);
+    await db.withTransaction(async (tx) => {
+      const upd = await tx.query(
+        `UPDATE users
+         SET password_hash = ?,
+             must_set_password = 0,
+             invite_token_hash = NULL,
+             invite_token_expires_at = NULL,
+             invite_accepted_at = NOW()
+         WHERE id = ? AND invite_token_hash = ?`,
+        [passHash, user.id, tokenHash]
+      );
+      if (upd.affectedRows === 0) {
+        throw new AppError('Invitation token already consumed', 400, 'INVALID_INVITE_TOKEN');
+      }
+      await tx.query('UPDATE refresh_tokens SET revoked_at = NOW() WHERE user_id = ? AND revoked_at IS NULL', [
+        user.id,
+      ]);
+    });
+
+    await recordAuditLog({
+      tenantId: null,
+      userId: user.id,
+      action: 'auth.invite_accepted',
+      entityType: 'user',
+      entityId: user.id,
+      ipAddress: req.ip,
+    });
+
+    res.json({ success: true, message: 'Account activated successfully. You can now sign in.' });
   })
 );
 

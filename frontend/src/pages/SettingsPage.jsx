@@ -21,6 +21,8 @@ export default function SettingsPage() {
   const [userOpen, setUserOpen] = useState(false);
   const [userForm, setUserForm] = useState({ name: '', email: '', phone: '', password: '', roleSlug: 'teacher', designation: '', branchId: '' });
   const [ticketForm, setTicketForm] = useState({ subject: '', category: 'technical', priority: 'medium', description: '' });
+  const [payInvoice, setPayInvoice] = useState(null);
+  const [manualUtr, setManualUtr] = useState('');
 
   const loadAll = async () => {
     try {
@@ -101,10 +103,18 @@ export default function SettingsPage() {
     }
   };
 
-  const paySaasInvoice = async (id) => {
-    await api.post(`/tenants/invoices/${id}/pay`, {});
-    toast('Subscription invoice paid cleanly!');
-    loadAll();
+  const submitInvoiceUtr = async (e) => {
+    e.preventDefault();
+    if (!payInvoice) return;
+    try {
+      const res = await api.post(`/tenants/invoices/${payInvoice.id}/pay`, { manual_utr: manualUtr });
+      toast(res.data.message || 'Payment reference submitted for verification');
+      setPayInvoice(null);
+      setManualUtr('');
+      loadAll();
+    } catch (err) {
+      toast(err.response?.data?.message || 'Submission failed', 'error');
+    }
   };
 
   const submitTicket = async (e) => {
@@ -270,8 +280,12 @@ export default function SettingsPage() {
                     <span className="font-extrabold text-slate-900">{formatINR(inv.amount)}</span>
                     {inv.status === 'paid' ? (
                       <Badge tone="emerald"><CheckCircle2 className="h-3 w-3" /> Paid</Badge>
+                    ) : inv.status === 'pending_verification' ? (
+                      <Badge tone="blue">Verifying ({inv.payment_ref})</Badge>
                     ) : (
-                      <Button size="xs" onClick={() => paySaasInvoice(inv.id)}>Pay Now</Button>
+                      <Button size="xs" onClick={() => { setPayInvoice(inv); setManualUtr(''); }}>
+                        Submit UTR
+                      </Button>
                     )}
                   </div>
                 </div>
@@ -321,7 +335,7 @@ export default function SettingsPage() {
             <Input label="Full Name *" value={userForm.name} onChange={(e) => setUserForm({ ...userForm, name: e.target.value })} required />
             <Input label="Email *" type="email" value={userForm.email} onChange={(e) => setUserForm({ ...userForm, email: e.target.value })} required />
             <Input label="Phone" value={userForm.phone} onChange={(e) => setUserForm({ ...userForm, phone: e.target.value })} />
-            <Input label="Temporary Password *" type="password" value={userForm.password} onChange={(e) => setUserForm({ ...userForm, password: e.target.value })} required />
+            <Input label="Temporary Password (optional — blank sends invite)" type="password" value={userForm.password} onChange={(e) => setUserForm({ ...userForm, password: e.target.value })} />
             <Select label="Role *" value={userForm.roleSlug} onChange={(e) => setUserForm({ ...userForm, roleSlug: e.target.value })}>
               <option value="branch_admin">Branch Admin</option>
               <option value="receptionist">Receptionist</option>
@@ -337,6 +351,27 @@ export default function SettingsPage() {
           <div className="flex justify-end gap-2">
             <Button type="button" variant="secondary" onClick={() => setUserOpen(false)}>Cancel</Button>
             <Button type="submit">Create User</Button>
+          </div>
+        </form>
+      </Modal>
+      <Modal
+        open={Boolean(payInvoice)}
+        onClose={() => setPayInvoice(null)}
+        title="Submit Subscription Payment Reference"
+        subtitle={payInvoice ? `${payInvoice.invoice_no} • ${formatINR(payInvoice.amount)}` : ''}
+        size="sm"
+      >
+        <form onSubmit={submitInvoiceUtr} className="space-y-4">
+          <Input
+            label="Bank / UPI UTR Reference (min 6 chars)"
+            placeholder="e.g. UTR412987654321"
+            value={manualUtr}
+            onChange={(e) => setManualUtr(e.target.value)}
+            required
+          />
+          <div className="flex justify-end gap-2">
+            <Button type="button" variant="secondary" onClick={() => setPayInvoice(null)}>Cancel</Button>
+            <Button type="submit">Submit for Verification</Button>
           </div>
         </form>
       </Modal>

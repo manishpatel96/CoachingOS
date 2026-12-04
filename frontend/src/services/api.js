@@ -1,13 +1,14 @@
 import axios from 'axios';
 
-const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:5000/api/v1';
+const API_BASE = import.meta.env.VITE_API_URL || '/api/v1';
 
-let inMemoryAccessToken = localStorage.getItem('coachingos_access_token') || null;
-
-export function setInMemoryToken(token) {
-  inMemoryAccessToken = token;
-  if (token) localStorage.setItem('coachingos_access_token', token);
-  else localStorage.removeItem('coachingos_access_token');
+export function clearLegacyTokenStorage() {
+  try {
+    localStorage.removeItem('coachingos_access_token');
+    localStorage.removeItem('coachingos_refresh_token');
+  } catch {
+    // ignore storage access issues
+  }
 }
 
 function getCookie(name) {
@@ -21,9 +22,6 @@ export const api = axios.create({
 });
 
 api.interceptors.request.use((config) => {
-  if (inMemoryAccessToken) {
-    config.headers.Authorization = `Bearer ${inMemoryAccessToken}`;
-  }
   const csrf = getCookie('coachingos_csrf');
   if (csrf && config.method && !['get', 'head', 'options'].includes(config.method.toLowerCase())) {
     config.headers['X-CSRF-Token'] = csrf;
@@ -41,27 +39,21 @@ api.interceptors.response.use(
       error.response?.status === 401 &&
       !original._retry &&
       !original.url?.includes('/auth/login') &&
-      !original.url?.includes('/auth/refresh')
+      !original.url?.includes('/auth/refresh') &&
+      !original.url?.includes('/auth/accept-invite')
     ) {
       original._retry = true;
       try {
         if (!refreshPromise) {
-          const refreshToken = localStorage.getItem('coachingos_refresh_token');
           refreshPromise = api
-            .post('/auth/refresh', refreshToken ? { refreshToken } : {})
+            .post('/auth/refresh', { deviceType: 'web' })
             .finally(() => {
               refreshPromise = null;
             });
         }
-        const res = await refreshPromise;
-        const newAccess = res.data?.data?.accessToken;
-        const newRefresh = res.data?.data?.refreshToken;
-        if (newAccess) setInMemoryToken(newAccess);
-        if (newRefresh) localStorage.setItem('coachingos_refresh_token', newRefresh);
+        await refreshPromise;
         return api(original);
       } catch {
-        setInMemoryToken(null);
-        localStorage.removeItem('coachingos_refresh_token');
         return Promise.reject(error);
       }
     }
@@ -70,9 +62,7 @@ api.interceptors.response.use(
 );
 
 export function getApiFileUrl(path) {
-  const token = inMemoryAccessToken || '';
-  const sep = path.includes('?') ? '&' : '?';
-  return `${API_BASE}${path}${token ? `${sep}_t=${Date.now()}` : ''}`;
+  return `${API_BASE}${path}`;
 }
 
 export async function downloadProtectedFile(path, filename) {

@@ -3,6 +3,7 @@ const { z } = require('zod');
 const db = require('../../config/database');
 const asyncHandler = require('../../utils/asyncHandler');
 const { optionalId } = require('../../utils/validators');
+const { getSandboxMessageStatus } = require('../../services/messagingService');
 const { authenticate } = require('../../middleware/authenticate');
 const { requirePermissions } = require('../../middleware/authorize');
 const { requireTenantContext } = require('../../middleware/tenantContext');
@@ -121,14 +122,15 @@ router.post(
       );
 
       const logChannel = body.channel === 'sms' ? 'sms' : 'whatsapp';
+      const msgStatus = getSandboxMessageStatus();
       const seenUserIds = new Set();
 
       for (const r of recipients) {
         if (body.channel !== 'in_app') {
           await tx.query(
             `INSERT INTO communication_logs (tenant_id, recipient_type, recipient_id, recipient_name, recipient_phone, channel, direction, subject, message, status, created_by)
-             VALUES (?, ?, ?, ?, ?, ?, 'outbound', ?, ?, 'sent', ?)`,
-            [req.tenantId, r.type, r.id, r.name, r.phone || '', logChannel, body.title, body.message, req.user.id]
+             VALUES (?, ?, ?, ?, ?, ?, 'outbound', ?, ?, ?, ?)`,
+            [req.tenantId, r.type, r.id, r.name, r.phone || '', logChannel, body.title, body.message, msgStatus, req.user.id]
           );
         }
         if (r.user_id && !seenUserIds.has(r.user_id)) {
@@ -187,7 +189,7 @@ router.post(
       call_outcome: z.string().optional().nullable(),
     });
     const body = schema.parse(req.body);
-    const status = body.channel === 'call' ? 'logged' : 'delivered';
+    const status = body.channel === 'call' ? 'logged' : getSandboxMessageStatus();
     const ref = `${body.channel.toUpperCase()}-${Date.now().toString().slice(-6)}`;
 
     const r = await db.query(

@@ -7,11 +7,82 @@ const asyncHandler = require('../../utils/asyncHandler');
 const { recordAuditLog } = require('../../utils/audit');
 const { streamFeeReceiptPdf } = require('../../utils/pdfGenerator');
 const { optionalId } = require('../../utils/validators');
+const {
+  createRazorpayOrder,
+  verifyRazorpayPaymentSignature,
+  verifyRazorpayWebhookSignature,
+} = require('../../services/paymentService');
+const { getSandboxMessageStatus } = require('../../services/messagingService');
 const { authenticate } = require('../../middleware/authenticate');
 const { requirePermissions } = require('../../middleware/authorize');
 const { requireTenantContext } = require('../../middleware/tenantContext');
 
 const router = express.Router();
+const feesWebhookRouter = express.Router();
+
+// ==========================================
+// RAZORPAY GATEWAY WEBHOOK (/api/v1/webhooks/razorpay)
+// ==========================================
+feesWebhookRouter.post(
+  '/razorpay',
+  asyncHandler(async (req, res) => {
+    const signature = req.headers['x-razorpay-signature'];
+    const rawBody = req.rawBody || Buffer.from(JSON.stringify(req.body || {}));
+    if (!verifyRazorpayWebhookSignature({ rawBody, signature: String(signature || '') })) {
+      throw new AppError('Invalid Razorpay webhook signature', 401, 'INVALID_WEBHOOK_SIGNATURE');
+    }
+
+    const event = req.body?.event;
+    const entity = req.body?.payload?.payment?.entity;
+
+    if (event === 'payment.captured' && entity?.order_id && entity?.id) {
+      const orderRow = await db.queryOne('SELECT * FROM payment_orders WHERE gateway_order_id = ?', [
+        entity.order_id,
+      ]);
+      if (orderRow && orderRow.status !== 'paid') {
+        const expectedPaise = Math.round(Number(orderRow.amount) * 100);
+        if (Number(entity.amount) >= expectedPaise) {
+          await db.withTransaction(async (tx) => {
+            await tx.query(
+              "UPDATE payment_orders SET status = 'paid', gateway_payment_id = ?, paid_at = NOW() WHERE id = ?",
+              [entity.id, orderRow.id]
+            );
+
+            if (orderRow.purpose === 'fee_payment' && orderRow.student_id) {
+              const receiptNo = `RCPT-${Date.now().toString().slice(-7)}-${Math.floor(10 + Math.random() * 89)}`;
+              await tx.query(
+                `INSERT INTO fee_payments (tenant_id, student_id, student_fee_account_id, installment_id, receipt_no, amount, payment_method, transaction_ref, gateway_order_id, gateway_payment_id, gateway_signature_verified, is_mock, verification_status, verified_at, paid_at, notes)
+                 VALUES (?, ?, ?, ?, ?, ?, 'razorpay', ?, ?, ?, 1, 0, 'verified', NOW(), NOW(), 'Verified via Razorpay Webhook')`,
+                [
+                  orderRow.tenant_id,
+                  orderRow.student_id,
+                  orderRow.entity_id,
+                  orderRow.installment_id || null,
+                  receiptNo,
+                  orderRow.amount,
+                  entity.id,
+                  entity.order_id,
+                  entity.id,
+                ]
+              );
+              await recalculateAccountAndInstallments(tx, orderRow.tenant_id, orderRow.entity_id);
+            } else if (orderRow.purpose === 'saas_invoice') {
+              await tx.query(
+                `UPDATE saas_invoices
+                 SET status = 'paid', payment_method = 'razorpay', payment_ref = ?, gateway_payment_id = ?, gateway_signature_verified = 1, is_mock = 0, paid_at = NOW()
+                 WHERE id = ? AND tenant_id = ?`,
+                [entity.id, entity.id, orderRow.entity_id, orderRow.tenant_id]
+              );
+            }
+          });
+        }
+      }
+    }
+
+    res.json({ success: true, received: true });
+  })
+);
+
 router.use(authenticate, requireTenantContext);
 
 async function verifyStudentAccess(req, studentId) {
@@ -285,11 +356,45 @@ router.post(
     ]);
     if (!student) throw new AppError('Student not found', 404, 'NOT_FOUND');
 
+    const account = await db.queryOne(
+      'SELECT id FROM student_fee_accounts WHERE student_id = ? AND tenant_id = ?',
+      [body.student_id, req.tenantId]
+    );
+    if (!account) throw new AppError('Fee account not found', 404, 'NOT_FOUND');
+
     const pa = tenant?.upi_id || env.integrations.defaultUpiId;
     const pn = encodeURIComponent(tenant?.name || 'CoachingOS');
     const tr = `COS${req.tenantId}S${body.student_id}T${Date.now().toString().slice(-6)}`;
     const tn = encodeURIComponent(`Fee-${student.enrollment_id}`);
     const upiUri = `upi://pay?pa=${encodeURIComponent(pa)}&pn=${pn}&am=${Number(body.amount).toFixed(2)}&cu=INR&tr=${tr}&tn=${tn}`;
+
+    let gatewayOrder = null;
+    try {
+      gatewayOrder = await createRazorpayOrder({
+        amountInr: body.amount,
+        receipt: tr,
+        notes: { tenantId: req.tenantId, studentId: body.student_id, purpose: 'fee_payment' },
+      });
+
+      await db.query(
+        `INSERT INTO payment_orders (tenant_id, purpose, entity_id, student_id, installment_id, amount, currency, receipt_ref, gateway_order_id, mode, status, created_by)
+         VALUES (?, 'fee_payment', ?, ?, ?, ?, ?, ?, ?, ?, 'created', ?)`,
+        [
+          req.tenantId,
+          account.id,
+          body.student_id,
+          body.installment_id || null,
+          body.amount,
+          gatewayOrder.currency,
+          tr,
+          gatewayOrder.orderId,
+          gatewayOrder.mode,
+          req.user.id,
+        ]
+      );
+    } catch (err) {
+      if (err.code !== 'PAYMENT_GATEWAY_NOT_CONFIGURED') throw err;
+    }
 
     res.json({
       success: true,
@@ -299,14 +404,170 @@ router.post(
         amount: body.amount,
         transactionRef: tr,
         upiUri,
-        razorpayOrderId: `order_${tr}`,
-        razorpayKeyId: env.integrations.razorpayKeyId,
+        razorpayOrderId: gatewayOrder?.orderId || null,
+        razorpayKeyId: gatewayOrder?.keyId || null,
+        gatewayMode: gatewayOrder?.mode || 'manual_upi_only',
+        allowDemoPayment: env.integrations.allowPaymentDemo,
       },
     });
   })
 );
 
-// Submit UPI UTR / Instant Razorpay Demo Payment (Parent, Student, or Staff)
+// Create Server-Verified Razorpay Order for Fee Payment
+router.post(
+  '/razorpay/create-order',
+  asyncHandler(async (req, res) => {
+    const schema = z.object({
+      student_id: z.coerce.number(),
+      amount: z.coerce.number().positive(),
+      installment_id: optionalId(),
+    });
+    const body = schema.parse(req.body);
+
+    const allowed = await verifyStudentAccess(req, body.student_id);
+    if (!allowed) throw new AppError('Access denied for this student fee account', 403, 'FORBIDDEN');
+
+    const account = await db.queryOne(
+      'SELECT id FROM student_fee_accounts WHERE student_id = ? AND tenant_id = ?',
+      [body.student_id, req.tenantId]
+    );
+    if (!account) throw new AppError('Fee account not found', 404, 'NOT_FOUND');
+
+    const receiptRef = `COS${req.tenantId}S${body.student_id}T${Date.now().toString().slice(-6)}`;
+    const order = await createRazorpayOrder({
+      amountInr: body.amount,
+      receipt: receiptRef,
+      notes: { tenantId: req.tenantId, studentId: body.student_id, purpose: 'fee_payment' },
+    });
+
+    await db.query(
+      `INSERT INTO payment_orders (tenant_id, purpose, entity_id, student_id, installment_id, amount, currency, receipt_ref, gateway_order_id, mode, status, created_by)
+       VALUES (?, 'fee_payment', ?, ?, ?, ?, ?, ?, ?, ?, 'created', ?)`,
+      [
+        req.tenantId,
+        account.id,
+        body.student_id,
+        body.installment_id || null,
+        body.amount,
+        order.currency,
+        receiptRef,
+        order.orderId,
+        order.mode,
+        req.user.id,
+      ]
+    );
+
+    res.status(201).json({
+      success: true,
+      data: {
+        ...order,
+        amount: body.amount,
+        receiptRef,
+      },
+    });
+  })
+);
+
+// Verify Razorpay Signature & Finalize Fee Payment (Never trusts frontend amount/status)
+router.post(
+  '/razorpay/verify',
+  asyncHandler(async (req, res) => {
+    const schema = z.object({
+      razorpay_order_id: z.string().min(6),
+      razorpay_payment_id: z.string().min(4),
+      razorpay_signature: z.string().min(10),
+    });
+    const body = schema.parse(req.body || {});
+
+    const orderRow = await db.queryOne(
+      `SELECT * FROM payment_orders
+       WHERE gateway_order_id = ? AND tenant_id = ? AND purpose = 'fee_payment'`,
+      [body.razorpay_order_id, req.tenantId]
+    );
+    if (!orderRow) throw new AppError('Payment order not found', 404, 'PAYMENT_ORDER_NOT_FOUND');
+
+    const allowed = await verifyStudentAccess(req, orderRow.student_id);
+    if (!allowed) throw new AppError('Access denied for this student', 403, 'FORBIDDEN');
+    if (orderRow.status === 'paid') {
+      throw new AppError('Payment order has already been verified', 409, 'ORDER_ALREADY_PAID');
+    }
+
+    const sigValid = verifyRazorpayPaymentSignature({
+      orderId: body.razorpay_order_id,
+      paymentId: body.razorpay_payment_id,
+      signature: body.razorpay_signature,
+    });
+    if (!sigValid) {
+      await recordAuditLog({
+        tenantId: req.tenantId,
+        userId: req.user.id,
+        action: 'fees.razorpay_signature_failed',
+        entityType: 'payment_order',
+        entityId: orderRow.id,
+        details: { orderId: body.razorpay_order_id },
+        ipAddress: req.ip,
+      });
+      throw new AppError('Invalid Razorpay payment signature', 400, 'INVALID_PAYMENT_SIGNATURE');
+    }
+
+    const isMock = orderRow.mode === 'mock_sandbox' ? 1 : 0;
+    const receiptNo = `RCPT-${Date.now().toString().slice(-7)}-${Math.floor(10 + Math.random() * 89)}`;
+
+    const paymentId = await db.withTransaction(async (tx) => {
+      await tx.query(
+        "UPDATE payment_orders SET status = 'paid', gateway_payment_id = ?, paid_at = NOW() WHERE id = ?",
+        [body.razorpay_payment_id, orderRow.id]
+      );
+
+      const pRes = await tx.query(
+        `INSERT INTO fee_payments (tenant_id, student_id, student_fee_account_id, installment_id, receipt_no, amount, payment_method, transaction_ref, gateway_order_id, gateway_payment_id, gateway_signature_verified, is_mock, verification_status, verified_at, paid_at, notes, created_by)
+         VALUES (?, ?, ?, ?, ?, ?, 'razorpay', ?, ?, ?, 1, ?, 'verified', NOW(), NOW(), ?, ?)`,
+        [
+          req.tenantId,
+          orderRow.student_id,
+          orderRow.entity_id,
+          orderRow.installment_id || null,
+          receiptNo,
+          orderRow.amount,
+          body.razorpay_payment_id,
+          body.razorpay_order_id,
+          body.razorpay_payment_id,
+          isMock,
+          isMock
+            ? '[SANDBOX MOCK] Razorpay Checkout Signature Verified (Test Mode)'
+            : 'Razorpay Checkout Payment Verified',
+          req.user.id,
+        ]
+      );
+
+      await recalculateAccountAndInstallments(tx, req.tenantId, orderRow.entity_id);
+      return pRes.insertId;
+    });
+
+    await recordAuditLog({
+      tenantId: req.tenantId,
+      userId: req.user.id,
+      action: 'fees.razorpay_verified',
+      entityType: 'fee_payment',
+      entityId: paymentId,
+      details: { orderId: body.razorpay_order_id, paymentId: body.razorpay_payment_id, mode: orderRow.mode },
+      ipAddress: req.ip,
+    });
+
+    res.status(201).json({
+      success: true,
+      data: {
+        paymentId,
+        receiptNo,
+        verificationStatus: 'verified',
+        mode: orderRow.mode,
+        isMock: Boolean(isMock),
+      },
+    });
+  })
+);
+
+// Submit Manual UPI UTR (or clearly labelled Sandbox Mock Demo ONLY in dev/test)
 router.post(
   '/submit-upi',
   asyncHandler(async (req, res) => {
@@ -321,6 +582,14 @@ router.post(
     });
     const body = schema.parse(req.body);
 
+    if (body.instant_razorpay_demo && !env.integrations.allowPaymentDemo) {
+      throw new AppError(
+        'Instant demo payment is disabled in production. Complete verified Razorpay checkout or submit a UPI UTR.',
+        403,
+        'DEMO_PAYMENT_DISABLED'
+      );
+    }
+
     const allowed = await verifyStudentAccess(req, body.student_id);
     if (!allowed) throw new AppError('Access denied for this student', 403, 'FORBIDDEN');
 
@@ -331,12 +600,13 @@ router.post(
     if (!account) throw new AppError('Fee account not found', 404, 'NOT_FOUND');
 
     const receiptNo = `RCPT-${Date.now().toString().slice(-7)}-${Math.floor(10 + Math.random() * 89)}`;
-    const verificationStatus = body.instant_razorpay_demo ? 'verified' : 'pending_verification';
+    const isMockDemo = Boolean(body.instant_razorpay_demo && env.integrations.allowPaymentDemo);
+    const verificationStatus = isMockDemo ? 'verified' : 'pending_verification';
 
     const paymentId = await db.withTransaction(async (tx) => {
       const pRes = await tx.query(
-        `INSERT INTO fee_payments (tenant_id, student_id, student_fee_account_id, installment_id, receipt_no, amount, payment_method, transaction_ref, upi_vpa, verification_status, verified_at, paid_at, notes, created_by)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${body.instant_razorpay_demo ? 'NOW()' : 'NULL'}, NOW(), ?, ?)`,
+        `INSERT INTO fee_payments (tenant_id, student_id, student_fee_account_id, installment_id, receipt_no, amount, payment_method, transaction_ref, upi_vpa, gateway_signature_verified, is_mock, verification_status, verified_at, paid_at, notes, created_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ${isMockDemo ? 'NOW()' : 'NULL'}, NOW(), ?, ?)`,
         [
           req.tenantId,
           body.student_id,
@@ -347,8 +617,11 @@ router.post(
           body.payment_method,
           body.transaction_ref,
           body.upi_vpa || 'parent@upi',
+          isMockDemo ? 1 : 0,
           verificationStatus,
-          body.instant_razorpay_demo ? 'Instant Razorpay Checkout Payment' : 'Online UPI UTR submitted for verification',
+          isMockDemo
+            ? '[SANDBOX MOCK] Local Dev Demo Payment (Not Gateway Verified)'
+            : 'Online UPI UTR submitted for accountant verification',
           req.user.id,
         ]
       );
@@ -361,7 +634,12 @@ router.post(
 
     res.status(201).json({
       success: true,
-      data: { paymentId, receiptNo, verificationStatus },
+      data: {
+        paymentId,
+        receiptNo,
+        verificationStatus,
+        isMock: isMockDemo,
+      },
     });
   })
 );
@@ -418,8 +696,8 @@ router.post(
       const msg = `Namaste ${item.parent_name || 'Parent'}, pending fee balance of INR ${Number(item.due_amount).toLocaleString('en-IN')} is due for ${item.student_name}. Pay securely via UPI on your Parent Portal.`;
       await db.query(
         `INSERT INTO communication_logs (tenant_id, recipient_type, recipient_id, recipient_name, recipient_phone, channel, direction, subject, message, status, created_by)
-         VALUES (?, 'parent', ?, ?, ?, 'whatsapp', 'outbound', 'Automated Fee Reminder', ?, 'sent', ?)`,
-        [req.tenantId, item.parent_id, item.parent_name || item.student_name, item.parent_phone || '', msg, req.user.id]
+         VALUES (?, 'parent', ?, ?, ?, 'whatsapp', 'outbound', 'Automated Fee Reminder', ?, ?, ?)`,
+        [req.tenantId, item.parent_id, item.parent_name || item.student_name, item.parent_phone || '', msg, getSandboxMessageStatus(), req.user.id]
       );
       if (item.parent_user_id) {
         await db.query(
@@ -506,4 +784,4 @@ router.post(
   })
 );
 
-module.exports = router;
+module.exports = { feesRouter: router, feesWebhookRouter };

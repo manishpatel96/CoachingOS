@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
-import api, { setInMemoryToken } from '../services/api';
+import api, { clearLegacyTokenStorage } from '../services/api';
 
 const AuthContext = createContext(null);
 
@@ -21,41 +21,31 @@ export function AuthProvider({ children }) {
   }, []);
 
   useEffect(() => {
-    const hasToken = localStorage.getItem('coachingos_access_token');
-    if (hasToken) {
-      fetchMe();
-    } else {
-      fetchMe();
-    }
+    clearLegacyTokenStorage();
+    fetchMe();
   }, [fetchMe]);
 
   const login = async (email, password) => {
     const res = await api.post('/auth/login', { email, password, deviceType: 'web' });
-    const { user: u, accessToken, refreshToken } = res.data.data;
-    if (accessToken) setInMemoryToken(accessToken);
-    if (refreshToken) localStorage.setItem('coachingos_refresh_token', refreshToken);
+    const { user: u } = res.data.data;
     setUser(u);
     return u;
   };
 
   const registerInstitute = async (payload) => {
     const res = await api.post('/auth/register-institute', payload);
-    const { user: u, accessToken, refreshToken } = res.data.data;
-    if (accessToken) setInMemoryToken(accessToken);
-    if (refreshToken) localStorage.setItem('coachingos_refresh_token', refreshToken);
+    const { user: u } = res.data.data;
     setUser(u);
     return u;
   };
 
   const logout = async () => {
     try {
-      const refreshToken = localStorage.getItem('coachingos_refresh_token');
-      await api.post('/auth/logout', refreshToken ? { refreshToken } : {});
+      await api.post('/auth/logout', {});
     } catch {
-      // ignore
+      // ignore network error on logout
     } finally {
-      setInMemoryToken(null);
-      localStorage.removeItem('coachingos_refresh_token');
+      clearLegacyTokenStorage();
       setUser(null);
     }
   };

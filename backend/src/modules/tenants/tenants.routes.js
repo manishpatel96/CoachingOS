@@ -5,6 +5,8 @@ const AppError = require('../../utils/AppError');
 const asyncHandler = require('../../utils/asyncHandler');
 const { hashPassword } = require('../../utils/password');
 const { recordAuditLog } = require('../../utils/audit');
+const { encryptSecret, parseTenantSettings, redactTenant } = require('../../utils/crypto');
+const { createRazorpayOrder, verifyRazorpayPaymentSignature } = require('../../services/paymentService');
 const { authenticate } = require('../../middleware/authenticate');
 const { requireRoles, requirePermissions } = require('../../middleware/authorize');
 const { requireTenantContext } = require('../../middleware/tenantContext');
@@ -90,7 +92,7 @@ platformRouter.get(
       FROM tenants t
       ORDER BY t.created_at DESC
     `);
-    res.json({ success: true, data: rows });
+    res.json({ success: true, data: rows.map(redactTenant) });
   })
 );
 
@@ -204,7 +206,7 @@ platformRouter.post(
     });
 
     const tenant = await db.queryOne('SELECT * FROM tenants WHERE id = ?', [created.tenantId]);
-    res.status(201).json({ success: true, data: tenant });
+    res.status(201).json({ success: true, data: redactTenant(tenant) });
   })
 );
 
@@ -236,7 +238,7 @@ platformRouter.patch(
     );
 
     const updated = await db.queryOne('SELECT * FROM tenants WHERE id = ?', [tenantId]);
-    res.json({ success: true, data: updated });
+    res.json({ success: true, data: redactTenant(updated) });
   })
 );
 
@@ -278,11 +280,42 @@ platformRouter.post(
 platformRouter.patch(
   '/invoices/:id/pay',
   asyncHandler(async (req, res) => {
+    const invoiceId = Number(req.params.id);
+    const schema = z.object({
+      payment_ref: z
+        .string()
+        .trim()
+        .min(6, 'Verified bank/UTR/gateway reference (minimum 6 characters) is required'),
+      payment_method: z.enum(['bank_transfer', 'upi', 'razorpay', 'cheque']).default('bank_transfer'),
+    });
+    const body = schema.parse(req.body || {});
+
+    const invoice = await db.queryOne('SELECT * FROM saas_invoices WHERE id = ?', [invoiceId]);
+    if (!invoice) throw new AppError('Invoice not found', 404, 'NOT_FOUND');
+    if (invoice.status === 'paid') throw new AppError('Invoice is already marked paid', 400, 'ALREADY_PAID');
+
     await db.query(
-      "UPDATE saas_invoices SET status = 'paid', payment_ref = ?, paid_at = NOW() WHERE id = ?",
-      [req.body?.payment_ref || `SAAS-PAY-${Date.now().toString().slice(-6)}`, Number(req.params.id)]
+      `UPDATE saas_invoices
+       SET status = 'paid',
+           payment_ref = ?,
+           payment_method = ?,
+           verified_by = ?,
+           paid_at = NOW()
+       WHERE id = ?`,
+      [body.payment_ref, body.payment_method, req.user.id, invoiceId]
     );
-    res.json({ success: true, message: 'Invoice marked paid' });
+
+    await recordAuditLog({
+      tenantId: invoice.tenant_id,
+      userId: req.user.id,
+      action: 'platform.invoice.verified_paid',
+      entityType: 'saas_invoice',
+      entityId: invoiceId,
+      details: { paymentRef: body.payment_ref, paymentMethod: body.payment_method },
+      ipAddress: req.ip,
+    });
+
+    res.json({ success: true, message: 'Invoice verified and marked paid' });
   })
 );
 
@@ -330,15 +363,9 @@ tenantRouter.get(
   asyncHandler(async (req, res) => {
     const tenant = await db.queryOne('SELECT * FROM tenants WHERE id = ?', [req.tenantId]);
     if (!tenant) throw new AppError('Institute not found', 404, 'NOT_FOUND');
-    const settings = typeof tenant.settings_json === 'string'
-      ? JSON.parse(tenant.settings_json || '{}')
-      : tenant.settings_json || {};
     res.json({
       success: true,
-      data: {
-        ...tenant,
-        hasGeminiKey: Boolean(settings.geminiApiKey),
-      },
+      data: redactTenant(tenant),
     });
   })
 );
@@ -362,17 +389,26 @@ tenantRouter.patch(
       tagline: z.string().optional(),
       custom_domain: z.string().optional().nullable(),
       gemini_api_key: z.string().optional(),
+      clear_gemini_key: z.boolean().optional(),
+      meta_app_secret: z.string().optional(),
+      clear_meta_secret: z.boolean().optional(),
       whatsapp_enabled: z.boolean().optional(),
       sms_enabled: z.boolean().optional(),
     });
     const body = schema.parse(req.body);
 
     const current = await db.queryOne('SELECT settings_json FROM tenants WHERE id = ?', [req.tenantId]);
-    const settings = typeof current?.settings_json === 'string'
-      ? JSON.parse(current.settings_json || '{}')
-      : current?.settings_json || {};
-    if (body.gemini_api_key !== undefined && body.gemini_api_key !== '') {
-      settings.geminiApiKey = body.gemini_api_key;
+    const settings = parseTenantSettings(current?.settings_json);
+    if (body.clear_gemini_key) {
+      delete settings.geminiApiKey;
+    } else if (body.gemini_api_key !== undefined && body.gemini_api_key.trim() !== '') {
+      settings.geminiApiKey = encryptSecret(body.gemini_api_key);
+    }
+
+    if (body.clear_meta_secret) {
+      delete settings.metaAppSecret;
+    } else if (body.meta_app_secret !== undefined && body.meta_app_secret.trim() !== '') {
+      settings.metaAppSecret = encryptSecret(body.meta_app_secret);
     }
 
     await db.query(
@@ -416,7 +452,7 @@ tenantRouter.patch(
     );
 
     const updated = await db.queryOne('SELECT * FROM tenants WHERE id = ?', [req.tenantId]);
-    res.json({ success: true, data: updated });
+    res.json({ success: true, data: redactTenant(updated) });
   })
 );
 
@@ -432,15 +468,204 @@ tenantRouter.get(
   })
 );
 
+async function verifySaasInvoiceGatewayPayment({ req, invoiceId, orderId, paymentId, signature }) {
+  const invoice = await db.queryOne(
+    'SELECT * FROM saas_invoices WHERE id = ? AND tenant_id = ?',
+    [invoiceId, req.tenantId]
+  );
+  if (!invoice) throw new AppError('Invoice not found', 404, 'NOT_FOUND');
+  if (invoice.status === 'paid') throw new AppError('Invoice is already paid', 400, 'ALREADY_PAID');
+
+  const order = await db.queryOne(
+    `SELECT * FROM payment_orders
+     WHERE gateway_order_id = ? AND tenant_id = ? AND purpose = 'saas_invoice' AND entity_id = ?`,
+    [orderId, req.tenantId, invoiceId]
+  );
+  if (!order) {
+    throw new AppError('Payment order not found for this invoice', 404, 'PAYMENT_ORDER_NOT_FOUND');
+  }
+  if (order.status === 'paid') {
+    throw new AppError('Payment order already processed', 409, 'ORDER_ALREADY_PAID');
+  }
+
+  const sigValid = verifyRazorpayPaymentSignature({
+    orderId,
+    paymentId,
+    signature,
+  });
+  if (!sigValid) {
+    await recordAuditLog({
+      tenantId: req.tenantId,
+      userId: req.user.id,
+      action: 'tenant.invoice.signature_failed',
+      entityType: 'saas_invoice',
+      entityId: invoiceId,
+      details: { orderId },
+      ipAddress: req.ip,
+    });
+    throw new AppError('Invalid Razorpay payment signature', 400, 'INVALID_PAYMENT_SIGNATURE');
+  }
+
+  const isMock = order.mode === 'mock_sandbox' ? 1 : 0;
+
+  await db.withTransaction(async (tx) => {
+    await tx.query(
+      "UPDATE payment_orders SET status = 'paid', gateway_payment_id = ?, paid_at = NOW() WHERE id = ?",
+      [paymentId, order.id]
+    );
+    await tx.query(
+      `UPDATE saas_invoices
+       SET status = 'paid',
+           payment_method = 'razorpay',
+           payment_ref = ?,
+           gateway_order_id = ?,
+           gateway_payment_id = ?,
+           gateway_signature_verified = 1,
+           is_mock = ?,
+           paid_at = NOW()
+       WHERE id = ? AND tenant_id = ?`,
+      [paymentId, orderId, paymentId, isMock, invoiceId, req.tenantId]
+    );
+  });
+
+  await recordAuditLog({
+    tenantId: req.tenantId,
+    userId: req.user.id,
+    action: 'tenant.invoice.verified_paid',
+    entityType: 'saas_invoice',
+    entityId: invoiceId,
+    details: { orderId, paymentId, mode: order.mode },
+    ipAddress: req.ip,
+  });
+
+  return { status: 'paid', mode: order.mode, isMock: Boolean(isMock) };
+}
+
+tenantRouter.post(
+  '/invoices/:id/create-order',
+  requirePermissions('institute.manage'),
+  asyncHandler(async (req, res) => {
+    const invoiceId = Number(req.params.id);
+    const invoice = await db.queryOne(
+      'SELECT * FROM saas_invoices WHERE id = ? AND tenant_id = ?',
+      [invoiceId, req.tenantId]
+    );
+    if (!invoice) throw new AppError('Invoice not found', 404, 'NOT_FOUND');
+    if (invoice.status === 'paid') throw new AppError('Invoice is already paid', 400, 'ALREADY_PAID');
+
+    const order = await createRazorpayOrder({
+      amountInr: Number(invoice.amount),
+      receipt: invoice.invoice_no,
+      notes: { tenantId: req.tenantId, invoiceId: invoice.id, purpose: 'saas_invoice' },
+    });
+
+    await db.query(
+      `INSERT INTO payment_orders (tenant_id, purpose, entity_id, amount, currency, receipt_ref, gateway_order_id, mode, status, created_by)
+       VALUES (?, 'saas_invoice', ?, ?, ?, ?, ?, ?, 'created', ?)`,
+      [
+        req.tenantId,
+        invoice.id,
+        Number(invoice.amount),
+        order.currency,
+        invoice.invoice_no,
+        order.orderId,
+        order.mode,
+        req.user.id,
+      ]
+    );
+
+    await db.query('UPDATE saas_invoices SET gateway_order_id = ? WHERE id = ?', [order.orderId, invoice.id]);
+
+    res.json({
+      success: true,
+      data: {
+        invoiceId: invoice.id,
+        invoiceNo: invoice.invoice_no,
+        amount: Number(invoice.amount),
+        ...order,
+      },
+    });
+  })
+);
+
+tenantRouter.post(
+  '/invoices/:id/verify-payment',
+  requirePermissions('institute.manage'),
+  asyncHandler(async (req, res) => {
+    const schema = z.object({
+      razorpay_order_id: z.string().min(6),
+      razorpay_payment_id: z.string().min(4),
+      razorpay_signature: z.string().min(10),
+    });
+    const body = schema.parse(req.body || {});
+    const result = await verifySaasInvoiceGatewayPayment({
+      req,
+      invoiceId: Number(req.params.id),
+      orderId: body.razorpay_order_id,
+      paymentId: body.razorpay_payment_id,
+      signature: body.razorpay_signature,
+    });
+    res.json({ success: true, data: result, message: 'Subscription payment verified cleanly' });
+  })
+);
+
 tenantRouter.post(
   '/invoices/:id/pay',
   requirePermissions('institute.manage'),
   asyncHandler(async (req, res) => {
-    await db.query(
-      "UPDATE saas_invoices SET status = 'paid', payment_ref = ?, paid_at = NOW() WHERE id = ? AND tenant_id = ?",
-      [req.body?.payment_ref || `UPI-SAAS-${Date.now().toString().slice(-6)}`, Number(req.params.id), req.tenantId]
+    const invoiceId = Number(req.params.id);
+    const body = req.body || {};
+
+    if (body.razorpay_order_id && body.razorpay_payment_id && body.razorpay_signature) {
+      const schema = z.object({
+        razorpay_order_id: z.string().min(6),
+        razorpay_payment_id: z.string().min(4),
+        razorpay_signature: z.string().min(10),
+      });
+      const parsed = schema.parse(body);
+      const result = await verifySaasInvoiceGatewayPayment({
+        req,
+        invoiceId,
+        orderId: parsed.razorpay_order_id,
+        paymentId: parsed.razorpay_payment_id,
+        signature: parsed.razorpay_signature,
+      });
+      return res.json({ success: true, data: result, message: 'Subscription payment verified cleanly' });
+    }
+
+    if (body.manual_utr) {
+      const { manual_utr } = z
+        .object({
+          manual_utr: z.string().trim().min(6, 'Valid UTR / bank reference (min 6 chars) is required'),
+        })
+        .parse(body);
+
+      const invoice = await db.queryOne(
+        'SELECT * FROM saas_invoices WHERE id = ? AND tenant_id = ?',
+        [invoiceId, req.tenantId]
+      );
+      if (!invoice) throw new AppError('Invoice not found', 404, 'NOT_FOUND');
+      if (invoice.status === 'paid') throw new AppError('Invoice is already paid', 400, 'ALREADY_PAID');
+
+      await db.query(
+        `UPDATE saas_invoices
+         SET status = 'pending_verification', payment_method = 'upi', payment_ref = ?
+         WHERE id = ? AND tenant_id = ?`,
+        [manual_utr, invoiceId, req.tenantId]
+      );
+
+      return res.json({
+        success: true,
+        data: { status: 'pending_verification', paymentRef: manual_utr },
+        message: 'Payment UTR submitted and queued for Platform billing verification.',
+      });
+    }
+
+    throw new AppError(
+      'Direct invoice completion is disabled. Verify via Razorpay checkout or submit a manual UTR for review.',
+      400,
+      'PAYMENT_VERIFICATION_REQUIRED'
     );
-    res.json({ success: true, message: 'Subscription invoice paid' });
   })
 );
 

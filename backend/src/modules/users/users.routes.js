@@ -1,9 +1,12 @@
 const express = require('express');
+const crypto = require('crypto');
 const { z } = require('zod');
 const db = require('../../config/database');
 const AppError = require('../../utils/AppError');
 const asyncHandler = require('../../utils/asyncHandler');
 const { hashPassword } = require('../../utils/password');
+const { hashToken } = require('../../utils/jwt');
+const { sendAccountInvite } = require('../../services/messagingService');
 const { recordAuditLog } = require('../../utils/audit');
 const { optionalId } = require('../../utils/validators');
 const { authenticate } = require('../../middleware/authenticate');
@@ -65,7 +68,8 @@ const createUserSchema = z.object({
   name: z.string().min(2),
   email: z.string().email(),
   phone: z.string().optional(),
-  password: z.string().min(6),
+  password: z.string().min(6).optional().or(z.literal('')),
+  sendInvite: z.boolean().optional().default(true),
   branchId: optionalId(),
   designation: z.string().optional(),
   roleSlug: z.string().min(2),
@@ -87,17 +91,42 @@ router.post(
     );
     if (!role) throw new AppError('Invalid role for this institute', 400, 'INVALID_ROLE');
 
-    const passHash = await hashPassword(body.password);
+    const hasExplicitPassword = Boolean(body.password && body.password.trim().length >= 6);
+    const passHash = await hashPassword(
+      hasExplicitPassword ? body.password : crypto.randomBytes(32).toString('hex')
+    );
+    const inviteTokenHash = hasExplicitPassword ? null : hashToken(crypto.randomBytes(24).toString('hex'));
+    const inviteExpiresAt = hasExplicitPassword ? null : new Date(Date.now() + 48 * 60 * 60 * 1000);
 
     const userId = await db.withTransaction(async (tx) => {
       const uRes = await tx.query(
-        `INSERT INTO users (tenant_id, branch_id, name, email, phone, password_hash, designation, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'active')`,
-        [req.tenantId, body.branchId || null, body.name, emailLower, body.phone || null, passHash, body.designation || role.slug]
+        `INSERT INTO users (tenant_id, branch_id, name, email, phone, password_hash, designation, status, must_set_password, invite_token_hash, invite_token_expires_at, invited_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ${hasExplicitPassword ? 'NULL' : 'NOW()'})`,
+        [
+          req.tenantId,
+          body.branchId || null,
+          body.name,
+          emailLower,
+          body.phone || null,
+          passHash,
+          body.designation || role.slug,
+          hasExplicitPassword ? 0 : 1,
+          inviteTokenHash,
+          inviteExpiresAt,
+        ]
       );
       await tx.query('INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)', [uRes.insertId, role.id]);
       return uRes.insertId;
     });
+
+    if (!hasExplicitPassword) {
+      await sendAccountInvite({
+        to: emailLower,
+        name: body.name,
+        roleLabel: role.slug,
+        instituteName: req.user?.tenant?.name,
+      });
+    }
 
     await recordAuditLog({
       tenantId: req.tenantId,
@@ -105,11 +134,14 @@ router.post(
       action: 'users.created',
       entityType: 'user',
       entityId: userId,
-      details: { email: emailLower, role: body.roleSlug },
+      details: { email: emailLower, role: body.roleSlug, invited: !hasExplicitPassword },
       ipAddress: req.ip,
     });
 
-    res.status(201).json({ success: true, data: { id: userId, email: emailLower, role: body.roleSlug } });
+    res.status(201).json({
+      success: true,
+      data: { id: userId, email: emailLower, role: body.roleSlug, invited: !hasExplicitPassword },
+    });
   })
 );
 
@@ -164,6 +196,39 @@ router.patch(
     }
 
     res.json({ success: true, message: 'User updated' });
+  })
+);
+
+router.post(
+  '/:id/invite',
+  requirePermissions('users.manage'),
+  asyncHandler(async (req, res) => {
+    const targetId = Number(req.params.id);
+    const target = await db.queryOne(
+      'SELECT id, name, email, designation FROM users WHERE id = ? AND tenant_id = ?',
+      [targetId, req.tenantId]
+    );
+    if (!target) throw new AppError('User not found in your institute', 404, 'NOT_FOUND');
+
+    const rawInviteToken = crypto.randomBytes(24).toString('hex');
+    const inviteTokenHash = hashToken(rawInviteToken);
+    const expiresAt = new Date(Date.now() + 48 * 60 * 60 * 1000);
+
+    await db.query(
+      `UPDATE users
+       SET must_set_password = 1, invite_token_hash = ?, invite_token_expires_at = ?, invited_at = NOW()
+       WHERE id = ? AND tenant_id = ?`,
+      [inviteTokenHash, expiresAt, targetId, req.tenantId]
+    );
+
+    await sendAccountInvite({
+      to: target.email,
+      name: target.name,
+      roleLabel: target.designation || 'Member',
+      instituteName: req.user?.tenant?.name,
+    });
+
+    res.json({ success: true, message: `Invitation issued for ${target.email}` });
   })
 );
 
