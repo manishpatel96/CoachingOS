@@ -3,6 +3,8 @@ const { z } = require('zod');
 const db = require('../../config/database');
 const AppError = require('../../utils/AppError');
 const asyncHandler = require('../../utils/asyncHandler');
+const { isTeacherOnly, getTeacherBatchIds, assertTeacherBatchAccess } = require('../../utils/accessScope');
+const { getSandboxMessageStatus } = require('../../services/messagingService');
 const { authenticate } = require('../../middleware/authenticate');
 const { requirePermissions } = require('../../middleware/authorize');
 const { requireTenantContext } = require('../../middleware/tenantContext');
@@ -19,6 +21,14 @@ router.get(
     const date = req.query.date || new Date().toISOString().slice(0, 10);
 
     if (!batchId) {
+      const teacherScoped = isTeacherOnly(req);
+      const teacherBatches = teacherScoped ? await getTeacherBatchIds(req) : [];
+      if (teacherScoped && teacherBatches.length === 0) {
+        return res.json({ success: true, data: { date, summary: [] } });
+      }
+      const batchFilter = teacherScoped
+        ? ` AND b.id IN (${teacherBatches.map(() => '?').join(',')})`
+        : '';
       // Return overall recent attendance summary by batch
       const summary = await db.query(
         `SELECT b.id AS batch_id, b.name AS batch_name,
@@ -28,10 +38,10 @@ router.get(
                 SUM(ar.status = 'leave') AS leave_count
          FROM batches b
          LEFT JOIN attendance_records ar ON ar.batch_id = b.id AND ar.attendance_date = ? AND ar.tenant_id = b.tenant_id
-         WHERE b.tenant_id = ?
+         WHERE b.tenant_id = ?${batchFilter}
          GROUP BY b.id
          ORDER BY b.id ASC`,
-        [date, req.tenantId]
+        [date, req.tenantId, ...teacherBatches]
       );
       return res.json({ success: true, data: { date, summary } });
     }
@@ -41,6 +51,7 @@ router.get(
       req.tenantId,
     ]);
     if (!batch) throw new AppError('Batch not found', 404, 'NOT_FOUND');
+    await assertTeacherBatchAccess(req, batchId);
 
     const roster = await db.query(
       `SELECT s.id AS student_id, s.enrollment_id, s.name AS student_name, s.phone,
@@ -83,6 +94,18 @@ router.post(
       req.tenantId,
     ]);
     if (!batch) throw new AppError('Batch not found', 404, 'NOT_FOUND');
+    await assertTeacherBatchAccess(req, body.batch_id);
+
+    if (body.entries.length > 0) {
+      const stuIds = [...new Set(body.entries.map((e) => e.student_id))];
+      const validRows = await db.query(
+        `SELECT id FROM students WHERE tenant_id = ? AND id IN (${stuIds.map(() => '?').join(',')})`,
+        [req.tenantId, ...stuIds]
+      );
+      if (validRows.length !== stuIds.length) {
+        throw new AppError('Invalid or cross-tenant student_id in attendance entries', 403, 'CROSS_TENANT_FORBIDDEN');
+      }
+    }
 
     let absentAlertsSent = 0;
 
@@ -123,13 +146,14 @@ router.post(
             const msg = `Absent Alert: ${studentInfo.student_name} was marked ABSENT on ${body.attendance_date} in ${batch.name}.`;
             await tx.query(
               `INSERT INTO communication_logs (tenant_id, recipient_type, recipient_id, recipient_name, recipient_phone, channel, direction, subject, message, status, created_by)
-               VALUES (?, 'parent', ?, ?, ?, 'whatsapp', 'outbound', 'Automated Absent Alert', ?, 'sent', ?)`,
+               VALUES (?, 'parent', ?, ?, ?, 'whatsapp', 'outbound', 'Automated Absent Alert', ?, ?, ?)`,
               [
                 req.tenantId,
                 studentInfo.parent_id || null,
                 studentInfo.parent_name || studentInfo.student_name,
                 studentInfo.parent_phone || '',
                 msg,
+                getSandboxMessageStatus(),
                 req.user.id,
               ]
             );
@@ -163,6 +187,21 @@ router.get(
   asyncHandler(async (req, res) => {
     const batchId = req.query.batchId ? Number(req.query.batchId) : null;
     const month = req.query.month || new Date().toISOString().slice(0, 7);
+    const teacherScoped = isTeacherOnly(req);
+    const teacherBatches = teacherScoped ? await getTeacherBatchIds(req) : [];
+
+    if (batchId) {
+      await assertTeacherBatchAccess(req, batchId);
+    } else if (teacherScoped && teacherBatches.length === 0) {
+      return res.json({ success: true, data: { month, students: [] } });
+    }
+
+    const batchFilter = batchId
+      ? 'AND s.batch_id = ?'
+      : teacherScoped
+      ? `AND s.batch_id IN (${teacherBatches.map(() => '?').join(',')})`
+      : '';
+    const batchParams = batchId ? [batchId] : teacherScoped ? teacherBatches : [];
 
     const rows = await db.query(
       `SELECT s.id AS student_id, s.enrollment_id, s.name AS student_name, b.name AS batch_name,
@@ -175,10 +214,10 @@ router.get(
        FROM students s
        LEFT JOIN batches b ON b.id = s.batch_id
        LEFT JOIN attendance_records ar ON ar.student_id = s.id AND ar.tenant_id = s.tenant_id AND DATE_FORMAT(ar.attendance_date, '%Y-%m') = ?
-       WHERE s.tenant_id = ? ${batchId ? 'AND s.batch_id = ?' : ''}
+       WHERE s.tenant_id = ? ${batchFilter}
        GROUP BY s.id
        ORDER BY attendance_pct DESC, s.name ASC`,
-      batchId ? [month, req.tenantId, batchId] : [month, req.tenantId]
+      [month, req.tenantId, ...batchParams]
     );
 
     res.json({ success: true, data: { month, students: rows } });

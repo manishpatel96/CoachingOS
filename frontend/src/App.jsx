@@ -24,6 +24,8 @@ const AiTestsPage = lazy(() => import('./pages/AiTestsPage'));
 const TakeTestPage = lazy(() => import('./pages/TakeTestPage'));
 const WhiteLabelAppPage = lazy(() => import('./pages/WhiteLabelAppPage'));
 
+const STAFF_ROLES = ['institute_owner', 'branch_admin', 'receptionist', 'teacher', 'accountant'];
+
 function PageLoader() {
   return (
     <div className="min-h-screen flex items-center justify-center bg-slate-50 text-sm text-slate-500">
@@ -32,7 +34,7 @@ function PageLoader() {
   );
 }
 
-function ProtectedRoute({ children, roles, permission }) {
+function ProtectedRoute({ children, roles, permission, anyPermission }) {
   const { user, loading, hasRole, hasPermission } = useAuth();
   const location = useLocation();
 
@@ -47,6 +49,10 @@ function ProtectedRoute({ children, roles, permission }) {
   }
 
   if (permission && !hasPermission(permission)) {
+    return <Navigate to="/" replace />;
+  }
+
+  if (anyPermission && !anyPermission.some((p) => hasPermission(p))) {
     return <Navigate to="/" replace />;
   }
 
@@ -87,7 +93,7 @@ export default function App() {
               <Route
                 path="/dashboard"
                 element={
-                  <ProtectedRoute>
+                  <ProtectedRoute roles={STAFF_ROLES}>
                     <DashboardPage />
                   </ProtectedRoute>
                 }
@@ -95,7 +101,7 @@ export default function App() {
               <Route
                 path="/reports"
                 element={
-                  <ProtectedRoute permission="analytics.view">
+                  <ProtectedRoute roles={STAFF_ROLES} permission="analytics.view">
                     <ReportsAnalyticsPage />
                   </ProtectedRoute>
                 }
@@ -103,7 +109,7 @@ export default function App() {
               <Route
                 path="/academics"
                 element={
-                  <ProtectedRoute permission="academics.view">
+                  <ProtectedRoute roles={STAFF_ROLES} permission="academics.view">
                     <AcademicsPage />
                   </ProtectedRoute>
                 }
@@ -111,7 +117,7 @@ export default function App() {
               <Route
                 path="/admissions"
                 element={
-                  <ProtectedRoute permission="admissions.view">
+                  <ProtectedRoute roles={STAFF_ROLES} permission="admissions.view">
                     <AdmissionsPage />
                   </ProtectedRoute>
                 }
@@ -119,7 +125,7 @@ export default function App() {
               <Route
                 path="/students"
                 element={
-                  <ProtectedRoute permission="students.view">
+                  <ProtectedRoute roles={STAFF_ROLES} permission="students.view">
                     <StudentsPage />
                   </ProtectedRoute>
                 }
@@ -127,7 +133,7 @@ export default function App() {
               <Route
                 path="/fees"
                 element={
-                  <ProtectedRoute permission="fees.view">
+                  <ProtectedRoute roles={STAFF_ROLES} permission="fees.view">
                     <FeesPage />
                   </ProtectedRoute>
                 }
@@ -135,7 +141,7 @@ export default function App() {
               <Route
                 path="/attendance"
                 element={
-                  <ProtectedRoute permission="attendance.view">
+                  <ProtectedRoute roles={STAFF_ROLES} permission="attendance.view">
                     <AttendancePage />
                   </ProtectedRoute>
                 }
@@ -143,7 +149,7 @@ export default function App() {
               <Route
                 path="/exams"
                 element={
-                  <ProtectedRoute permission="exams.view">
+                  <ProtectedRoute roles={STAFF_ROLES} permission="exams.view">
                     <ExamsPage />
                   </ProtectedRoute>
                 }
@@ -151,7 +157,7 @@ export default function App() {
               <Route
                 path="/ai-tests"
                 element={
-                  <ProtectedRoute permission="exams.view">
+                  <ProtectedRoute roles={STAFF_ROLES} permission="exams.view">
                     <AiTestsPage />
                   </ProtectedRoute>
                 }
@@ -159,7 +165,7 @@ export default function App() {
               <Route
                 path="/take-test/:testId"
                 element={
-                  <ProtectedRoute>
+                  <ProtectedRoute roles={['student', 'institute_owner', 'branch_admin', 'teacher']}>
                     <TakeTestPage />
                   </ProtectedRoute>
                 }
@@ -167,7 +173,7 @@ export default function App() {
               <Route
                 path="/communication"
                 element={
-                  <ProtectedRoute>
+                  <ProtectedRoute roles={STAFF_ROLES} anyPermission={['communication.view', 'automation.manage']}>
                     <CommunicationAutomationPage />
                   </ProtectedRoute>
                 }
@@ -175,7 +181,7 @@ export default function App() {
               <Route
                 path="/parent-portal"
                 element={
-                  <ProtectedRoute>
+                  <ProtectedRoute roles={['parent', 'institute_owner', 'branch_admin', 'receptionist', 'teacher']}>
                     <ParentPortalPage />
                   </ProtectedRoute>
                 }
@@ -183,7 +189,7 @@ export default function App() {
               <Route
                 path="/student-portal"
                 element={
-                  <ProtectedRoute>
+                  <ProtectedRoute roles={['student', 'institute_owner', 'branch_admin', 'teacher']}>
                     <StudentPortalPage />
                   </ProtectedRoute>
                 }
@@ -191,7 +197,7 @@ export default function App() {
               <Route
                 path="/settings"
                 element={
-                  <ProtectedRoute>
+                  <ProtectedRoute roles={['institute_owner', 'branch_admin']} anyPermission={['institute.manage', 'users.manage']}>
                     <SettingsPage />
                   </ProtectedRoute>
                 }

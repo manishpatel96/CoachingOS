@@ -27,7 +27,18 @@ export default function LoginPage() {
   const fromPath = location.state?.from;
 
   const resolveDestination = (u) => {
-    if (fromPath && !u.roles?.includes('super_admin')) return fromPath;
+    if (u.roles?.includes('super_admin')) return '/platform';
+    if (u.roles?.includes('student')) {
+      if (fromPath && (fromPath.startsWith('/student-portal') || fromPath.startsWith('/take-test'))) {
+        return fromPath;
+      }
+      return '/student-portal';
+    }
+    if (u.roles?.includes('parent')) {
+      if (fromPath && fromPath.startsWith('/parent-portal')) return fromPath;
+      return '/parent-portal';
+    }
+    if (fromPath && !fromPath.startsWith('/platform')) return fromPath;
     return getLandingRoute(u);
   };
 

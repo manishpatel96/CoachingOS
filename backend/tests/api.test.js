@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
 const crypto = require('node:crypto');
+const jwt = require('jsonwebtoken');
 const app = require('../src/app');
 const db = require('../src/config/database');
 const env = require('../src/config/env');
@@ -735,7 +736,7 @@ test('Security: Webhook signature verification, Razorpay webhook, rate limiting,
     body: { email: 'owner@yuvaacademy.in', password: 'Demo@12345', deviceType: 'android' },
   });
   const yuvaTests = await req('/tests', { token: ownerLogin.data.data.accessToken });
-  const crossTest = await req(`/tests/${yuvaTests.data.data[0].id}`, { token: apexToken });
+  const crossTest = await req(`/tests/${yuvaTests.data.data[0].id}/analytics`, { token: apexToken });
   assert.equal(crossTest.status, 404);
 
   // 4. Production env validation fails on weak/missing secrets and root DB user
@@ -811,4 +812,537 @@ test('Security: Webhook signature verification, Razorpay webhook, rate limiting,
   } finally {
     process.env.NODE_ENV = prevErrEnv;
   }
+});
+
+test('Phase 2 QA: Complete Auth Lifecycle — All 8 roles, expired JWT, logout revocation, refresh reuse attack, password reset & suspended tenant', async () => {
+  // 1. Verify login for all 8 supported roles
+  const logins = [
+    ['admin@coachingos.com', 'Admin@CoachingOS123!', 'super_admin'],
+    ['owner@yuvaacademy.in', 'Demo@12345', 'institute_owner'],
+    ['branch@yuvaacademy.in', 'Demo@12345', 'branch_admin'],
+    ['reception@yuvaacademy.in', 'Demo@12345', 'receptionist'],
+    ['ria.sharma@yuvaacademy.in', 'Demo@12345', 'teacher'],
+    ['accounts@yuvaacademy.in', 'Demo@12345', 'accountant'],
+    ['parent@yuvaacademy.in', 'Demo@12345', 'parent'],
+    ['student@yuvaacademy.in', 'Demo@12345', 'student'],
+  ];
+
+  let ownerAuth = null;
+  for (const [email, password, expectedRole] of logins) {
+    const r = await req('/auth/login', {
+      method: 'POST',
+      body: { email, password, deviceType: 'android' },
+    });
+    assert.equal(r.status, 200, `Expected 200 login for ${expectedRole}`);
+    assert.ok(r.data.data.user.roles.includes(expectedRole), `Role ${expectedRole} present`);
+    if (expectedRole === 'institute_owner') ownerAuth = r.data.data;
+  }
+
+  // 2. Expired access token rejected
+  const expiredJwt = jwt.sign(
+    { sub: ownerAuth.user.id, tenantId: ownerAuth.user.tenantId, roles: ['institute_owner'] },
+    env.jwt.accessSecret,
+    { expiresIn: '-10s', issuer: 'coachingos-api' }
+  );
+  const expRes = await req('/auth/me', { token: expiredJwt });
+  assert.equal(expRes.status, 401);
+  assert.equal(expRes.data.code, 'TOKEN_EXPIRED');
+
+  // 3. Logout revokes refresh session cleanly
+  const logoutSess = await req('/auth/login', {
+    method: 'POST',
+    body: { email: 'reception@yuvaacademy.in', password: 'Demo@12345', deviceType: 'android' },
+  });
+  const logoutRes = await req('/auth/logout', {
+    method: 'POST',
+    body: { refreshToken: logoutSess.data.data.refreshToken },
+  });
+  assert.equal(logoutRes.status, 200);
+  const afterLogoutRefresh = await req('/auth/refresh', {
+    method: 'POST',
+    body: { refreshToken: logoutSess.data.data.refreshToken, deviceType: 'android' },
+  });
+  assert.equal(afterLogoutRefresh.status, 401);
+
+  // 4. Refresh token reuse outside grace window revokes entire token family
+  const reuseSess = await req('/auth/login', {
+    method: 'POST',
+    body: { email: 'accounts@yuvaacademy.in', password: 'Demo@12345', deviceType: 'android' },
+  });
+  const parentRt = reuseSess.data.data.refreshToken;
+  const rot1 = await req('/auth/refresh', {
+    method: 'POST',
+    body: { refreshToken: parentRt, deviceType: 'android' },
+  });
+  assert.equal(rot1.status, 200);
+  const childRt = rot1.data.data.refreshToken;
+
+  // Expire grace window manually to simulate late token replay attack
+  await db.query('UPDATE refresh_tokens SET grace_until = DATE_SUB(NOW(), INTERVAL 1 MINUTE) WHERE token_hash = ?', [
+    hashToken(parentRt),
+  ]);
+  const reuseAttempt = await req('/auth/refresh', {
+    method: 'POST',
+    body: { refreshToken: parentRt, deviceType: 'android' },
+  });
+  assert.equal(reuseAttempt.status, 401);
+  assert.equal(reuseAttempt.data.code, 'REFRESH_REUSE_DETECTED');
+
+  // Entire family revoked: even the valid rotated child token must now be rejected
+  const victimChildUse = await req('/auth/refresh', {
+    method: 'POST',
+    body: { refreshToken: childRt, deviceType: 'android' },
+  });
+  assert.equal(victimChildUse.status, 401);
+
+  // 5. Password reset flow (end-to-end forgot-password -> reset-password, timezone-safe, single-use + revokes prior refresh tokens)
+  const branchUser = await db.queryOne("SELECT id, password_hash FROM users WHERE email = 'branch@yuvaacademy.in'");
+  const resetSess = await req('/auth/login', {
+    method: 'POST',
+    body: { email: 'branch@yuvaacademy.in', password: 'Demo@12345', deviceType: 'android' },
+  });
+  const prevNodeEnv = process.env.NODE_ENV;
+  process.env.NODE_ENV = 'development';
+  let resetRaw = null;
+  try {
+    const forgotRes = await req('/auth/forgot-password', {
+      method: 'POST',
+      body: { email: 'branch@yuvaacademy.in' },
+    });
+    assert.equal(forgotRes.status, 200);
+    resetRaw = forgotRes.data.previewResetToken;
+    assert.ok(resetRaw, 'Expected dev previewResetToken from /auth/forgot-password');
+  } finally {
+    process.env.NODE_ENV = prevNodeEnv;
+  }
+
+  const doReset = await req('/auth/reset-password', {
+    method: 'POST',
+    body: { token: resetRaw, newPassword: 'NewBranchPass#2026' },
+  });
+  assert.equal(doReset.status, 200);
+  // Old refresh token revoked & second reset reuse rejected
+  const staleRtAfterReset = await req('/auth/refresh', {
+    method: 'POST',
+    body: { refreshToken: resetSess.data.data.refreshToken, deviceType: 'android' },
+  });
+  assert.equal(staleRtAfterReset.status, 401);
+  const reuseReset = await req('/auth/reset-password', {
+    method: 'POST',
+    body: { token: resetRaw, newPassword: 'AnotherPass#2026' },
+  });
+  assert.equal(reuseReset.status, 400);
+  // Restore original seed password hash for branch user cleanly
+  await db.query('UPDATE users SET password_hash = ? WHERE id = ?', [branchUser.password_hash, branchUser.id]);
+
+  // 6. Expired invite token rejected cleanly
+  const expInvRaw = crypto.randomBytes(20).toString('hex');
+  await db.query(
+    'UPDATE users SET invite_token_hash = ?, invite_token_expires_at = DATE_SUB(NOW(), INTERVAL 1 HOUR) WHERE id = ?',
+    [hashToken(expInvRaw), branchUser.id]
+  );
+  const expInvRes = await req('/auth/accept-invite', {
+    method: 'POST',
+    body: { token: expInvRaw, newPassword: 'StrongPassword#99' },
+  });
+  assert.equal(expInvRes.status, 400);
+  assert.equal(expInvRes.data.code, 'INVALID_INVITE_TOKEN');
+  await db.query('UPDATE users SET invite_token_hash = NULL, invite_token_expires_at = NULL WHERE id = ?', [
+    branchUser.id,
+  ]);
+
+  // 7. Suspended institute blocks both login and refresh
+  const apexSess = await req('/auth/login', {
+    method: 'POST',
+    body: { email: 'owner@apexscience.in', password: 'Demo@12345', deviceType: 'android' },
+  });
+  const apexRow = await db.queryOne("SELECT id, status FROM tenants WHERE slug = 'apex-science'");
+  await db.query("UPDATE tenants SET status = 'suspended' WHERE id = ?", [apexRow.id]);
+  try {
+    const suspLogin = await req('/auth/login', {
+      method: 'POST',
+      body: { email: 'owner@apexscience.in', password: 'Demo@12345', deviceType: 'android' },
+    });
+    assert.equal(suspLogin.status, 403);
+    assert.equal(suspLogin.data.code, 'TENANT_SUSPENDED');
+
+    const suspRefresh = await req('/auth/refresh', {
+      method: 'POST',
+      body: { refreshToken: apexSess.data.data.refreshToken, deviceType: 'android' },
+    });
+    assert.equal(suspRefresh.status, 403);
+    assert.equal(suspRefresh.data.code, 'TENANT_SUSPENDED');
+  } finally {
+    await db.query('UPDATE tenants SET status = ? WHERE id = ?', [apexRow.status, apexRow.id]);
+  }
+});
+
+test('Phase 2 QA: RBAC Matrix Enforcement — Student, Parent (linked-only), Teacher (batch-scoped), Accountant, Receptionist & Super Admin boundaries', async () => {
+  const loginAs = async (email, password = 'Demo@12345') => {
+    const r = await req('/auth/login', { method: 'POST', body: { email, password, deviceType: 'android' } });
+    return r.data.data.accessToken;
+  };
+
+  const ownerToken = await loginAs('owner@yuvaacademy.in');
+  const teacherToken = await loginAs('ria.sharma@yuvaacademy.in');
+  const accountantToken = await loginAs('accounts@yuvaacademy.in');
+  const receptionistToken = await loginAs('reception@yuvaacademy.in');
+  const parentToken = await loginAs('parent@yuvaacademy.in');
+  const studentToken = await loginAs('student@yuvaacademy.in');
+
+  // Identify an unlinked 3rd student in Yuva Career Academy & a batch NOT taught by Ria Sharma
+  const yuvaAllStudents = await req('/students', { token: ownerToken });
+  const unlinkedStudent = yuvaAllStudents.data.data.find(
+    (s) => s.enrollment_id !== 'YCA-2026-0001' && s.enrollment_id !== 'YCA-2026-0002'
+  );
+  assert.ok(unlinkedStudent);
+
+  const teacherBatches = await req('/institute/batches', { token: teacherToken });
+  const allBatches = await req('/institute/batches', { token: ownerToken });
+  const riaBatchIds = new Set(teacherBatches.data.data.map((b) => b.id));
+  const otherBatch = allBatches.data.data.find((b) => !riaBatchIds.has(b.id));
+  assert.ok(otherBatch, 'Expected at least one batch not assigned to Ria Sharma');
+  const otherBatchStudent = yuvaAllStudents.data.data.find((s) => s.batch_id === otherBatch.id);
+  assert.ok(otherBatchStudent, 'Expected at least one student in another teacher batch');
+
+  // 1. Student blocked from admin/staff/parent routes; staff notices filtered out
+  const staffOnlyNotice = await req('/communication/notices', {
+    method: 'POST',
+    token: ownerToken,
+    body: { title: 'Internal Staff Meeting', message: 'Confidential staff payroll discussion', audience: 'staff' },
+  });
+  assert.equal(staffOnlyNotice.status, 201);
+
+  for (const [method, path, body] of [
+    ['GET', '/platform/tenants'],
+    ['GET', '/users'],
+    ['GET', '/roles'],
+    ['GET', '/fees/accounts'],
+    ['POST', '/fees/collect', { student_id: 1, amount: 100 }],
+    ['GET', '/admissions/enquiries'],
+    ['GET', '/attendance'],
+    ['GET', '/analytics/dashboard'],
+    ['GET', '/analytics/search?q=Aarav'],
+    ['GET', '/analytics/reports'],
+    ['GET', '/institute/branches'],
+    ['GET', '/institute/leaves'],
+    ['GET', '/portal/parent'],
+    ['POST', '/communication/notices', { title: 'x', message: 'xyz' }],
+    ['POST', '/tests/ai-generate', { subject: 'Math', topic: 'Algebra', count: 1 }],
+  ]) {
+    const res = await req(path, { method, token: studentToken, body });
+    assert.equal(res.status, 403, `Student must be 403 on ${method} ${path}, got ${res.status}`);
+  }
+
+  const stuNotices = await req('/communication/notices', { token: studentToken });
+  assert.equal(stuNotices.status, 200);
+  assert.equal(
+    stuNotices.data.data.some((n) => n.audience === 'staff'),
+    false,
+    'Student must never receive staff-only notices'
+  );
+  await db.query('DELETE FROM notices WHERE id = ?', [staffOnlyNotice.data.data.noticeId]);
+
+  // 2. Parent blocked from staff routes & restricted strictly to linked children
+  for (const [method, path] of [
+    ['GET', '/analytics/dashboard'],
+    ['GET', '/analytics/search?q=Aarav'],
+    ['GET', '/students'],
+    ['GET', '/fees/accounts'],
+    ['GET', '/institute/leaves'],
+    ['GET', '/portal/student'],
+  ]) {
+    const res = await req(path, { method, token: parentToken });
+    assert.equal(res.status, 403, `Parent must be 403 on ${method} ${path}, got ${res.status}`);
+  }
+
+  const probeUnlinkedPortal = await req(`/portal/parent?studentId=${unlinkedStudent.id}`, { token: parentToken });
+  assert.equal(probeUnlinkedPortal.status, 403);
+
+  const probeUnlinkedUpi = await req('/fees/upi-intent', {
+    method: 'POST',
+    token: parentToken,
+    body: { student_id: unlinkedStudent.id, amount: 500 },
+  });
+  assert.equal(probeUnlinkedUpi.status, 403);
+
+  // Unlinked receipt PDF / rank card PDF / marksheet PDF blocked
+  const ownerPayments = await req('/fees/payments', { token: ownerToken });
+  const unlinkedPay = ownerPayments.data.data.find((p) => p.student_id === unlinkedStudent.id);
+  if (unlinkedPay) {
+    const rPdf = await req(`/fees/payments/${unlinkedPay.id}/receipt.pdf`, { token: parentToken });
+    assert.equal(rPdf.status, 403);
+  }
+  const examsRes = await req('/exams', { token: ownerToken });
+  if (examsRes.data.data.length > 0) {
+    const rankPdf = await req(`/exams/${examsRes.data.data[0].id}/students/${unlinkedStudent.id}/rank-card.pdf`, {
+      token: parentToken,
+    });
+    assert.equal(rankPdf.status, 403);
+  }
+
+  // 3. Teacher batch scoping & admin restrictions
+  const teacherStudents = await req('/students', { token: teacherToken });
+  assert.equal(teacherStudents.status, 200);
+  assert.ok(teacherStudents.data.data.every((s) => riaBatchIds.has(s.batch_id)));
+
+  const tOtherBatchStudents = await req(`/students?batchId=${otherBatch.id}`, { token: teacherToken });
+  assert.equal(tOtherBatchStudents.status, 403);
+
+  const tOtherStudent = await req(`/students/${otherBatchStudent.id}`, { token: teacherToken });
+  assert.equal(tOtherStudent.status, 403);
+
+  const tOtherAttGet = await req(`/attendance?batchId=${otherBatch.id}&date=2026-12-04`, { token: teacherToken });
+  assert.equal(tOtherAttGet.status, 403);
+
+  const tOtherAttMark = await req('/attendance/mark', {
+    method: 'POST',
+    token: teacherToken,
+    body: { batch_id: otherBatch.id, attendance_date: '2026-12-04', entries: [] },
+  });
+  assert.equal(tOtherAttMark.status, 403);
+
+  const tOtherLessonPlan = await req('/institute/lesson-plans', {
+    method: 'POST',
+    token: teacherToken,
+    body: { batch_id: otherBatch.id, title: 'Unauthorized Plan', subject: 'Physics', plan_date: '2026-12-12' },
+  });
+  assert.equal(tOtherLessonPlan.status, 403);
+
+  const tFees = await req('/fees/collect', {
+    method: 'POST',
+    token: teacherToken,
+    body: { student_id: otherBatchStudent.id, amount: 100 },
+  });
+  assert.equal(tFees.status, 403);
+
+  // 4. Accountant, Receptionist, and Owner platform boundary checks
+  assert.equal((await req('/admissions/enquiries', { method: 'POST', token: accountantToken, body: { student_name: 'x', phone: '9999999999' } })).status, 403);
+  assert.equal((await req('/portal/parent', { token: accountantToken })).status, 403);
+  assert.equal((await req('/fees/collect', { method: 'POST', token: receptionistToken, body: { student_id: 1, amount: 100 } })).status, 403);
+  assert.equal((await req('/platform/tenants', { token: ownerToken })).status, 403);
+  assert.equal((await req('/platform/overview', { token: receptionistToken })).status, 403);
+});
+
+test('Phase 2 QA: Multi-Tenant Isolation — Institute B cannot read, mutate or export Institute A records', async () => {
+  const yuvaOwner = (
+    await req('/auth/login', {
+      method: 'POST',
+      body: { email: 'owner@yuvaacademy.in', password: 'Demo@12345', deviceType: 'android' },
+    })
+  ).data.data.accessToken;
+  const apexOwner = (
+    await req('/auth/login', {
+      method: 'POST',
+      body: { email: 'owner@apexscience.in', password: 'Demo@12345', deviceType: 'android' },
+    })
+  ).data.data.accessToken;
+
+  const [yuvaStudents, yuvaPayments, yuvaExams, yuvaTests, yuvaBatches, yuvaLessons, yuvaUsers, yuvaRoles, yuvaEnquiries] =
+    await Promise.all([
+      req('/students', { token: yuvaOwner }),
+      req('/fees/payments', { token: yuvaOwner }),
+      req('/exams', { token: yuvaOwner }),
+      req('/tests', { token: yuvaOwner }),
+      req('/institute/batches', { token: yuvaOwner }),
+      req('/institute/lesson-plans', { token: yuvaOwner }),
+      req('/users', { token: yuvaOwner }),
+      req('/roles', { token: yuvaOwner }),
+      req('/admissions/enquiries', { token: yuvaOwner }),
+    ]);
+
+  const yStudentId = yuvaStudents.data.data[0].id;
+  const yPaymentId = yuvaPayments.data.data[0].id;
+  const yExamId = yuvaExams.data.data[0].id;
+  const yTestId = yuvaTests.data.data[0].id;
+  const yBatchId = yuvaBatches.data.data[0].id;
+  const yLessonId = yuvaLessons.data.data[0].id;
+  const yUserId = yuvaUsers.data.data[0].id;
+  const yRoleId = yuvaRoles.data.data.roles[0].id;
+  const yEnqBefore = yuvaEnquiries.data.data[0];
+
+  const yExamAnalytics = await req(`/tests/${yTestId}/analytics`, { token: yuvaOwner });
+  const yAttemptId = yExamAnalytics.data.data.attempts?.[0]?.id;
+
+  // Every cross-tenant API & PDF request from Institute B must fail cleanly with 404 or 403
+  assert.equal((await req(`/students/${yStudentId}`, { token: apexOwner })).status, 404);
+  assert.equal((await req(`/students/${yStudentId}`, { method: 'PATCH', token: apexOwner, body: { name: 'Hacked' } })).status, 404);
+  assert.equal((await req(`/fees/payments/${yPaymentId}/receipt.pdf`, { token: apexOwner })).status, 404);
+  assert.equal((await req(`/fees/payments/${yPaymentId}/verify`, { method: 'PATCH', token: apexOwner, body: { status: 'rejected' } })).status, 404);
+  assert.equal((await req(`/exams/${yExamId}/marks`, { token: apexOwner })).status, 404);
+  assert.equal((await req(`/exams/${yExamId}/results`, { token: apexOwner })).status, 404);
+  assert.equal((await req(`/exams/${yExamId}/students/${yStudentId}/rank-card.pdf`, { token: apexOwner })).status, 404);
+  assert.equal((await req(`/tests/${yTestId}/analytics`, { token: apexOwner })).status, 404);
+  assert.equal((await req(`/tests/${yTestId}/status`, { method: 'PATCH', token: apexOwner, body: { status: 'draft' } })).status, 404);
+  assert.equal((await req(`/attendance?batchId=${yBatchId}&date=2026-12-04`, { token: apexOwner })).status, 404);
+  assert.equal((await req(`/users/${yUserId}`, { method: 'PATCH', token: apexOwner, body: { status: 'suspended' } })).status, 404);
+  assert.equal((await req(`/roles/${yRoleId}/permissions`, { method: 'PUT', token: apexOwner, body: { permissions: [] } })).status, 404);
+
+  if (yAttemptId) {
+    assert.equal((await req(`/tests/attempts/${yAttemptId}/result`, { token: apexOwner })).status, 404);
+    assert.equal((await req(`/tests/attempts/${yAttemptId}/marksheet.pdf`, { token: apexOwner })).status, 404);
+  }
+
+  // Verify Institute A lesson plan / enquiry untouched when Institute B targets its ID
+  const yLessonStatusBefore = yuvaLessons.data.data[0].status;
+  await req(`/institute/lesson-plans/${yLessonId}`, {
+    method: 'PATCH',
+    token: apexOwner,
+    body: { status: yLessonStatusBefore === 'completed' ? 'planned' : 'completed' },
+  });
+  const yLessonRow = await db.queryOne('SELECT status FROM lesson_plans WHERE id = ?', [yLessonId]);
+  assert.equal(yLessonRow.status, yLessonStatusBefore);
+
+  if (yEnqBefore) {
+    await req(`/admissions/enquiries/${yEnqBefore.id}`, {
+      method: 'PATCH',
+      token: apexOwner,
+      body: { notes: 'Cross-tenant tamper attempt' },
+    });
+    const yEnqRow = await db.queryOne('SELECT notes FROM enquiries WHERE id = ?', [yEnqBefore.id]);
+    assert.equal(yEnqRow.notes, yEnqBefore.notes);
+  }
+
+  // Forged cross-tenant foreign key references in marks & batch creation rejected
+  const apexExams = await req('/exams', { token: apexOwner });
+  const apexCourses = await req('/institute/courses', { token: apexOwner });
+  const apexBranches = await req('/institute/branches', { token: apexOwner });
+  const yuvaCourses = await req('/institute/courses', { token: yuvaOwner });
+
+  const crossFkBatch = await req('/institute/batches', {
+    method: 'POST',
+    token: apexOwner,
+    body: {
+      branch_id: apexBranches.data.data[0].id,
+      course_id: yuvaCourses.data.data[0].id,
+      name: 'Cross FK Batch',
+      code: 'XFK-1',
+    },
+  });
+  assert.equal(crossFkBatch.status, 400);
+
+  if (apexExams.data.data.length > 0 && apexExams.data.data[0].subjects?.length > 0) {
+    const crossMarks = await req(`/exams/${apexExams.data.data[0].id}/marks`, {
+      method: 'POST',
+      token: apexOwner,
+      body: {
+        entries: [
+          {
+            student_id: yStudentId,
+            exam_subject_id: apexExams.data.data[0].subjects[0].id,
+            marks_obtained: 95,
+          },
+        ],
+      },
+    });
+    assert.equal(crossMarks.status, 403);
+    assert.equal(crossMarks.data.code, 'CROSS_TENANT_FORBIDDEN');
+  }
+});
+
+test('Phase 2 QA: Same-institute student cannot tamper with another student live attempt & Zod v4 validation formatting works', async () => {
+  const yuvaOwner = (
+    await req('/auth/login', {
+      method: 'POST',
+      body: { email: 'owner@yuvaacademy.in', password: 'Demo@12345', deviceType: 'android' },
+    })
+  ).data.data.accessToken;
+
+  const studentALogin = (
+    await req('/auth/login', {
+      method: 'POST',
+      body: { email: 'student@yuvaacademy.in', password: 'Demo@12345', deviceType: 'android' },
+    })
+  ).data.data.accessToken;
+
+  // Create open online test & let Student A start an attempt
+  const qBank = await req('/tests/questions', { token: yuvaOwner });
+  const qId = qBank.data.data[0].id;
+  const openTest = await req('/tests', {
+    method: 'POST',
+    token: yuvaOwner,
+    body: { title: 'Phase 2 Isolation Live Test', subject: 'Math', duration_minutes: 15, question_ids: [qId] },
+  });
+  assert.equal(openTest.status, 201);
+  const testId = openTest.data.data.id;
+
+  const startedA = await req(`/tests/${testId}/start`, { method: 'POST', token: studentALogin });
+  assert.equal(startedA.status, 200);
+  const attemptIdA = startedA.data.data.attempt.id;
+
+  // Admit & activate Student B inside same institute
+  const uniq = Date.now().toString().slice(-6);
+  const stuBEmail = `studentb.${uniq}@yuvaacademy.in`;
+  const parBEmail = `parentb.${uniq}@yuvaacademy.in`;
+  const admitB = await req('/admissions/admit', {
+    method: 'POST',
+    token: yuvaOwner,
+    body: {
+      student_name: 'Student B Isolation',
+      student_email: stuBEmail,
+      student_phone: '+91-9988776600',
+      parent_name: 'Parent B',
+      parent_email: parBEmail,
+      parent_phone: `+91-9988${uniq}`,
+    },
+  });
+  assert.equal(admitB.status, 201);
+
+  const stuBRow = await db.queryOne('SELECT id FROM users WHERE email = ?', [stuBEmail]);
+  const rawTok = crypto.randomBytes(24).toString('hex');
+  await db.query('UPDATE users SET invite_token_hash = ? WHERE id = ?', [hashToken(rawTok), stuBRow.id]);
+  await req('/auth/accept-invite', {
+    method: 'POST',
+    body: { token: rawTok, newPassword: 'StudentBPass#2026' },
+  });
+  const studentBLogin = (
+    await req('/auth/login', {
+      method: 'POST',
+      body: { email: stuBEmail, password: 'StudentBPass#2026', deviceType: 'android' },
+    })
+  ).data.data.accessToken;
+
+  // Student B MUST be blocked from tampering with or reading Student A's attempt
+  const tamperAns = await req(`/tests/attempts/${attemptIdA}/answer`, {
+    method: 'POST',
+    token: studentBLogin,
+    body: { question_id: qId, selected_option: 'A' },
+  });
+  assert.equal(tamperAns.status, 403);
+
+  const tamperCheat = await req(`/tests/attempts/${attemptIdA}/anti-cheat`, {
+    method: 'POST',
+    token: studentBLogin,
+    body: { event_type: 'tab_switch' },
+  });
+  assert.equal(tamperCheat.status, 403);
+
+  const tamperSubmit = await req(`/tests/attempts/${attemptIdA}/submit`, {
+    method: 'POST',
+    token: studentBLogin,
+  });
+  assert.equal(tamperSubmit.status, 403);
+
+  const readOtherResult = await req(`/tests/attempts/${attemptIdA}/result`, { token: studentBLogin });
+  assert.equal(readOtherResult.status, 403);
+
+  const readOtherPdf = await req(`/tests/attempts/${attemptIdA}/marksheet.pdf`, { token: studentBLogin });
+  assert.equal(readOtherPdf.status, 403);
+
+  // Verify Zod v4 validation formatting produces 400 VALIDATION_ERROR with field details
+  const badPayload = await req('/auth/login', {
+    method: 'POST',
+    body: { email: 'not-an-email', password: '12' },
+  });
+  assert.equal(badPayload.status, 400);
+  assert.equal(badPayload.data.code, 'VALIDATION_ERROR');
+  assert.ok(Array.isArray(badPayload.data.errors) && badPayload.data.errors.length > 0);
+  assert.ok(badPayload.data.errors[0].field);
+
+  // Cleanup test records
+  await db.query('DELETE FROM test_attempts WHERE id = ?', [attemptIdA]);
+  await db.query('DELETE FROM online_tests WHERE id = ?', [testId]);
+  await db.query('DELETE FROM students WHERE id = ?', [admitB.data.data.studentId]);
+  await db.query('DELETE FROM parents WHERE id = ?', [admitB.data.data.parentId]);
+  await db.query('DELETE FROM users WHERE email IN (?, ?)', [stuBEmail, parBEmail]);
 });

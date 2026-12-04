@@ -4,6 +4,14 @@ const db = require('../../config/database');
 const AppError = require('../../utils/AppError');
 const asyncHandler = require('../../utils/asyncHandler');
 const { optionalId } = require('../../utils/validators');
+const {
+  isPortalOnlyUser,
+  isTeacherOnly,
+  getTeacherBatchIds,
+  assertTeacherBatchAccess,
+  getAccessibleStudentIds,
+  requireStaff,
+} = require('../../utils/accessScope');
 const { authenticate } = require('../../middleware/authenticate');
 const { requirePermissions } = require('../../middleware/authorize');
 const { requireTenantContext } = require('../../middleware/tenantContext');
@@ -16,6 +24,7 @@ router.use(authenticate, requireTenantContext);
 // ==========================================
 router.get(
   '/branches',
+  requireStaff,
   requirePermissions('academics.view'),
   asyncHandler(async (req, res) => {
     const rows = await db.query(
@@ -56,6 +65,7 @@ router.post(
 
 router.get(
   '/sessions',
+  requireStaff,
   requirePermissions('academics.view'),
   asyncHandler(async (req, res) => {
     const rows = await db.query(
@@ -97,6 +107,7 @@ router.post(
 // ==========================================
 router.get(
   '/courses',
+  requireStaff,
   requirePermissions('academics.view'),
   asyncHandler(async (req, res) => {
     const rows = await db.query(
@@ -138,19 +149,27 @@ router.post(
 // ==========================================
 router.get(
   '/batches',
+  requireStaff,
   requirePermissions('academics.view'),
   asyncHandler(async (req, res) => {
-    const rows = await db.query(
-      `SELECT b.*, br.name AS branch_name, c.name AS course_name, u.name AS teacher_name,
+    let sql = `SELECT b.*, br.name AS branch_name, c.name AS course_name, u.name AS teacher_name,
         (SELECT COUNT(*) FROM students s WHERE s.batch_id = b.id AND s.tenant_id = b.tenant_id AND s.status = 'active') AS student_count
        FROM batches b
        LEFT JOIN branches br ON br.id = b.branch_id
        LEFT JOIN courses c ON c.id = b.course_id
        LEFT JOIN users u ON u.id = b.teacher_user_id
-       WHERE b.tenant_id = ?
-       ORDER BY b.id ASC`,
-      [req.tenantId]
-    );
+       WHERE b.tenant_id = ?`;
+    const params = [req.tenantId];
+
+    if (isTeacherOnly(req)) {
+      const teacherBatches = await getTeacherBatchIds(req);
+      if (teacherBatches.length === 0) return res.json({ success: true, data: [] });
+      sql += ` AND b.id IN (${teacherBatches.map(() => '?').join(',')})`;
+      params.push(...teacherBatches);
+    }
+
+    sql += ' ORDER BY b.id ASC';
+    const rows = await db.query(sql, params);
     res.json({ success: true, data: rows });
   })
 );
@@ -178,6 +197,18 @@ router.post(
       req.tenantId,
     ]);
     if (!branch) throw new AppError('Invalid branch', 400, 'INVALID_BRANCH');
+    const course = await db.queryOne('SELECT id FROM courses WHERE id = ? AND tenant_id = ?', [
+      body.course_id,
+      req.tenantId,
+    ]);
+    if (!course) throw new AppError('Invalid course', 400, 'INVALID_COURSE');
+    if (body.teacher_user_id) {
+      const teacher = await db.queryOne('SELECT id FROM users WHERE id = ? AND tenant_id = ?', [
+        body.teacher_user_id,
+        req.tenantId,
+      ]);
+      if (!teacher) throw new AppError('Invalid teacher for this institute', 400, 'INVALID_TEACHER');
+    }
 
     const r = await db.query(
       `INSERT INTO batches (tenant_id, branch_id, course_id, session_id, name, code, subject_focus, teacher_user_id, timing_label, room_no, max_capacity, status)
@@ -206,17 +237,33 @@ router.post(
 // ==========================================
 router.get(
   '/timetable',
+  requireStaff,
   requirePermissions('academics.view'),
   asyncHandler(async (req, res) => {
     const batchId = req.query.batchId ? Number(req.query.batchId) : null;
+    const teacherScoped = isTeacherOnly(req);
+    const teacherBatches = teacherScoped ? await getTeacherBatchIds(req) : [];
+    if (batchId) {
+      await assertTeacherBatchAccess(req, batchId);
+    } else if (teacherScoped && teacherBatches.length === 0) {
+      return res.json({ success: true, data: [] });
+    }
+
+    const batchFilter = batchId
+      ? 'AND t.batch_id = ?'
+      : teacherScoped
+      ? `AND t.batch_id IN (${teacherBatches.map(() => '?').join(',')})`
+      : '';
+    const batchParams = batchId ? [batchId] : teacherScoped ? teacherBatches : [];
+
     const rows = await db.query(
       `SELECT t.*, b.name AS batch_name, u.name AS teacher_name
        FROM timetable_slots t
        JOIN batches b ON b.id = t.batch_id
        LEFT JOIN users u ON u.id = t.teacher_user_id
-       WHERE t.tenant_id = ? ${batchId ? 'AND t.batch_id = ?' : ''}
+       WHERE t.tenant_id = ? ${batchFilter}
        ORDER BY FIELD(t.day_of_week, 'Mon','Tue','Wed','Thu','Fri','Sat','Sun'), t.start_time ASC`,
-      batchId ? [req.tenantId, batchId] : [req.tenantId]
+      [req.tenantId, ...batchParams]
     );
     res.json({ success: true, data: rows });
   })
@@ -236,6 +283,13 @@ router.post(
       room_no: z.string().optional(),
     });
     const body = schema.parse(req.body);
+    const batch = await db.queryOne('SELECT id FROM batches WHERE id = ? AND tenant_id = ?', [
+      body.batch_id,
+      req.tenantId,
+    ]);
+    if (!batch) throw new AppError('Batch not found', 404, 'NOT_FOUND');
+    await assertTeacherBatchAccess(req, body.batch_id);
+
     const r = await db.query(
       `INSERT INTO timetable_slots (tenant_id, batch_id, teacher_user_id, day_of_week, start_time, end_time, subject_name, room_no)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -247,16 +301,24 @@ router.post(
 
 router.get(
   '/lesson-plans',
+  requireStaff,
   requirePermissions('academics.view'),
   asyncHandler(async (req, res) => {
+    const teacherScoped = isTeacherOnly(req);
+    const teacherBatches = teacherScoped ? await getTeacherBatchIds(req) : [];
+    if (teacherScoped && teacherBatches.length === 0) return res.json({ success: true, data: [] });
+    const batchFilter = teacherScoped
+      ? ` AND lp.batch_id IN (${teacherBatches.map(() => '?').join(',')})`
+      : '';
+
     const rows = await db.query(
       `SELECT lp.*, b.name AS batch_name, u.name AS teacher_name
        FROM lesson_plans lp
        JOIN batches b ON b.id = lp.batch_id
        LEFT JOIN users u ON u.id = lp.teacher_user_id
-       WHERE lp.tenant_id = ?
+       WHERE lp.tenant_id = ?${batchFilter}
        ORDER BY lp.plan_date DESC`,
-      [req.tenantId]
+      [req.tenantId, ...teacherBatches]
     );
     res.json({ success: true, data: rows });
   })
@@ -276,6 +338,13 @@ router.post(
       notes: z.string().optional(),
     });
     const body = schema.parse(req.body);
+    const batch = await db.queryOne('SELECT id FROM batches WHERE id = ? AND tenant_id = ?', [
+      body.batch_id,
+      req.tenantId,
+    ]);
+    if (!batch) throw new AppError('Batch not found', 404, 'NOT_FOUND');
+    await assertTeacherBatchAccess(req, body.batch_id);
+
     const r = await db.query(
       `INSERT INTO lesson_plans (tenant_id, batch_id, teacher_user_id, title, subject, chapter, plan_date, status, notes)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -289,10 +358,18 @@ router.patch(
   '/lesson-plans/:id',
   requirePermissions('academics.manage'),
   asyncHandler(async (req, res) => {
+    const lpId = Number(req.params.id);
     const status = z.enum(['planned', 'in_progress', 'completed']).parse(req.body?.status);
+    const lp = await db.queryOne('SELECT id, batch_id FROM lesson_plans WHERE id = ? AND tenant_id = ?', [
+      lpId,
+      req.tenantId,
+    ]);
+    if (!lp) throw new AppError('Lesson plan not found', 404, 'NOT_FOUND');
+    await assertTeacherBatchAccess(req, lp.batch_id);
+
     await db.query(
       'UPDATE lesson_plans SET status = ? WHERE id = ? AND tenant_id = ?',
-      [status, Number(req.params.id), req.tenantId]
+      [status, lpId, req.tenantId]
     );
     res.json({ success: true, message: `Lesson plan marked ${status}` });
   })
@@ -300,16 +377,24 @@ router.patch(
 
 router.get(
   '/assignments',
+  requireStaff,
   requirePermissions('academics.view'),
   asyncHandler(async (req, res) => {
+    const teacherScoped = isTeacherOnly(req);
+    const teacherBatches = teacherScoped ? await getTeacherBatchIds(req) : [];
+    if (teacherScoped && teacherBatches.length === 0) return res.json({ success: true, data: [] });
+    const batchFilter = teacherScoped
+      ? ` AND a.batch_id IN (${teacherBatches.map(() => '?').join(',')})`
+      : '';
+
     const rows = await db.query(
       `SELECT a.*, b.name AS batch_name, u.name AS teacher_name
        FROM assignments a
        JOIN batches b ON b.id = a.batch_id
        LEFT JOIN users u ON u.id = a.teacher_user_id
-       WHERE a.tenant_id = ?
+       WHERE a.tenant_id = ?${batchFilter}
        ORDER BY a.due_date ASC`,
-      [req.tenantId]
+      [req.tenantId, ...teacherBatches]
     );
     res.json({ success: true, data: rows });
   })
@@ -328,6 +413,13 @@ router.post(
       max_marks: z.coerce.number().default(25),
     });
     const body = schema.parse(req.body);
+    const batch = await db.queryOne('SELECT id FROM batches WHERE id = ? AND tenant_id = ?', [
+      body.batch_id,
+      req.tenantId,
+    ]);
+    if (!batch) throw new AppError('Batch not found', 404, 'NOT_FOUND');
+    await assertTeacherBatchAccess(req, body.batch_id);
+
     const r = await db.query(
       `INSERT INTO assignments (tenant_id, batch_id, teacher_user_id, title, subject, description, due_date, max_marks, status)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active')`,
@@ -339,6 +431,7 @@ router.post(
 
 router.get(
   '/leaves',
+  requireStaff,
   requirePermissions('academics.view'),
   asyncHandler(async (req, res) => {
     const rows = await db.query(
@@ -361,10 +454,36 @@ router.post(
       reason: z.string().min(3),
     });
     const body = schema.parse(req.body);
+
+    let requesterType = body.requester_type;
+    let studentId = body.student_id || null;
+
+    if (isPortalOnlyUser(req)) {
+      requesterType = 'student';
+      const allowedIds = await getAccessibleStudentIds(req);
+      if (allowedIds.length === 0) {
+        throw new AppError('Forbidden: no student profile linked to this account', 403, 'FORBIDDEN');
+      }
+      if (studentId) {
+        if (!allowedIds.includes(Number(studentId))) {
+          throw new AppError('Forbidden: cannot submit leave for another student', 403, 'FORBIDDEN');
+        }
+      } else {
+        studentId = allowedIds[0];
+      }
+    } else if (studentId) {
+      const stu = await db.queryOne('SELECT id, batch_id FROM students WHERE id = ? AND tenant_id = ?', [
+        studentId,
+        req.tenantId,
+      ]);
+      if (!stu) throw new AppError('Student not found', 404, 'NOT_FOUND');
+      await assertTeacherBatchAccess(req, stu.batch_id);
+    }
+
     const r = await db.query(
       `INSERT INTO leave_requests (tenant_id, user_id, student_id, requester_name, requester_type, from_date, to_date, reason, status)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')`,
-      [req.tenantId, req.user.id, body.student_id || null, body.requester_name || req.user.name, body.requester_type, body.from_date, body.to_date, body.reason]
+      [req.tenantId, req.user.id, studentId, body.requester_name || req.user.name, requesterType, body.from_date, body.to_date, body.reason]
     );
     res.status(201).json({ success: true, data: { id: r.insertId } });
   })
@@ -385,6 +504,7 @@ router.patch(
 
 router.get(
   '/library',
+  requireStaff,
   requirePermissions('academics.view'),
   asyncHandler(async (req, res) => {
     const rows = await db.query(

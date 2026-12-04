@@ -5,6 +5,7 @@ const AppError = require('../../utils/AppError');
 const asyncHandler = require('../../utils/asyncHandler');
 const { streamRankCardPdf } = require('../../utils/pdfGenerator');
 const { optionalId } = require('../../utils/validators');
+const { isTeacherOnly, getTeacherBatchIds, assertTeacherBatchAccess } = require('../../utils/accessScope');
 const { authenticate } = require('../../middleware/authenticate');
 const { requirePermissions } = require('../../middleware/authorize');
 const { requireTenantContext } = require('../../middleware/tenantContext');
@@ -27,16 +28,26 @@ router.get(
   '/',
   requirePermissions('exams.view'),
   asyncHandler(async (req, res) => {
-    const exams = await db.query(
-      `SELECT e.*, b.name AS batch_name, c.name AS course_name,
+    let sql = `SELECT e.*, b.name AS batch_name, c.name AS course_name,
         (SELECT COUNT(*) FROM exam_results er WHERE er.exam_id = e.id) AS results_count
        FROM exams e
        LEFT JOIN batches b ON b.id = e.batch_id
        LEFT JOIN courses c ON c.id = e.course_id
-       WHERE e.tenant_id = ?
-       ORDER BY e.exam_date DESC, e.id DESC`,
-      [req.tenantId]
-    );
+       WHERE e.tenant_id = ?`;
+    const params = [req.tenantId];
+
+    if (isTeacherOnly(req)) {
+      const teacherBatches = await getTeacherBatchIds(req);
+      if (teacherBatches.length > 0) {
+        sql += ` AND (e.batch_id IS NULL OR e.batch_id IN (${teacherBatches.map(() => '?').join(',')}))`;
+        params.push(...teacherBatches);
+      } else {
+        sql += ' AND e.batch_id IS NULL';
+      }
+    }
+
+    sql += ' ORDER BY e.exam_date DESC, e.id DESC';
+    const exams = await db.query(sql, params);
     const subjects = await db.query('SELECT * FROM exam_subjects WHERE tenant_id = ?', [req.tenantId]);
     const subjMap = new Map();
     for (const s of subjects) {
@@ -74,6 +85,15 @@ router.post(
     });
     const body = schema.parse(req.body);
 
+    if (body.batch_id) {
+      const b = await db.queryOne('SELECT id FROM batches WHERE id = ? AND tenant_id = ?', [
+        body.batch_id,
+        req.tenantId,
+      ]);
+      if (!b) throw new AppError('Batch not found', 404, 'NOT_FOUND');
+      await assertTeacherBatchAccess(req, body.batch_id);
+    }
+
     const examId = await db.withTransaction(async (tx) => {
       const exRes = await tx.query(
         `INSERT INTO exams (tenant_id, batch_id, course_id, title, exam_type, exam_date, status, created_by)
@@ -105,6 +125,7 @@ router.get(
       req.tenantId,
     ]);
     if (!exam) throw new AppError('Exam not found', 404, 'NOT_FOUND');
+    if (exam.batch_id) await assertTeacherBatchAccess(req, exam.batch_id);
 
     const subjects = await db.query('SELECT * FROM exam_subjects WHERE exam_id = ? AND tenant_id = ?', [
       examId,
@@ -144,11 +165,37 @@ router.post(
     });
     const body = schema.parse(req.body);
 
-    const exam = await db.queryOne('SELECT id FROM exams WHERE id = ? AND tenant_id = ?', [
+    const exam = await db.queryOne('SELECT id, batch_id FROM exams WHERE id = ? AND tenant_id = ?', [
       examId,
       req.tenantId,
     ]);
     if (!exam) throw new AppError('Exam not found', 404, 'NOT_FOUND');
+    if (exam.batch_id) await assertTeacherBatchAccess(req, exam.batch_id);
+
+    if (body.entries.length > 0) {
+      const stuIds = [...new Set(body.entries.map((e) => e.student_id))];
+      const stuRows = await db.query(
+        `SELECT id, batch_id FROM students WHERE tenant_id = ? AND id IN (${stuIds.map(() => '?').join(',')})`,
+        [req.tenantId, ...stuIds]
+      );
+      if (stuRows.length !== stuIds.length) {
+        throw new AppError('Invalid or cross-tenant student_id in marks entries', 403, 'CROSS_TENANT_FORBIDDEN');
+      }
+      if (isTeacherOnly(req)) {
+        for (const sRow of stuRows) {
+          await assertTeacherBatchAccess(req, sRow.batch_id);
+        }
+      }
+
+      const subjIds = [...new Set(body.entries.map((e) => e.exam_subject_id))];
+      const subjRows = await db.query(
+        `SELECT id FROM exam_subjects WHERE tenant_id = ? AND exam_id = ? AND id IN (${subjIds.map(() => '?').join(',')})`,
+        [req.tenantId, examId, ...subjIds]
+      );
+      if (subjRows.length !== subjIds.length) {
+        throw new AppError('Invalid exam_subject_id for this exam', 400, 'INVALID_SUBJECT');
+      }
+    }
 
     await db.withTransaction(async (tx) => {
       for (const e of body.entries) {
@@ -183,6 +230,7 @@ router.post(
       req.tenantId,
     ]);
     if (!exam) throw new AppError('Exam not found', 404, 'NOT_FOUND');
+    if (exam.batch_id) await assertTeacherBatchAccess(req, exam.batch_id);
 
     const subjects = await db.query('SELECT * FROM exam_subjects WHERE exam_id = ? AND tenant_id = ?', [
       examId,
@@ -277,6 +325,7 @@ router.get(
       req.tenantId,
     ]);
     if (!exam) throw new AppError('Exam not found', 404, 'NOT_FOUND');
+    if (exam.batch_id) await assertTeacherBatchAccess(req, exam.batch_id);
 
     const results = await db.query(
       `SELECT er.*, s.name AS student_name, s.enrollment_id, b.name AS batch_name
@@ -342,6 +391,9 @@ router.get(
     );
 
     if (!exam || !student) throw new AppError('Exam or student not found', 404, 'NOT_FOUND');
+    if (isTeacherOnly(req) && !req.user.roles.includes('super_admin')) {
+      await assertTeacherBatchAccess(req, student.batch_id);
+    }
     streamRankCardPdf(res, { tenant, exam, student, result, marks });
   })
 );

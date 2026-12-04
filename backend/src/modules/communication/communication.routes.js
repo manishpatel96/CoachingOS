@@ -7,6 +7,7 @@ const { getSandboxMessageStatus } = require('../../services/messagingService');
 const { authenticate } = require('../../middleware/authenticate');
 const { requirePermissions } = require('../../middleware/authorize');
 const { requireTenantContext } = require('../../middleware/tenantContext');
+const { isPortalOnlyUser } = require('../../utils/accessScope');
 
 const router = express.Router();
 router.use(authenticate);
@@ -41,15 +42,48 @@ router.use(requireTenantContext);
 router.get(
   '/notices',
   asyncHandler(async (req, res) => {
-    const rows = await db.query(
-      `SELECT n.*, b.name AS batch_name, u.name AS created_by_name
+    let sql = `
+      SELECT n.*, b.name AS batch_name, u.name AS created_by_name
        FROM notices n
        LEFT JOIN batches b ON b.id = n.batch_id
        LEFT JOIN users u ON u.id = n.created_by
        WHERE n.tenant_id = ?
-       ORDER BY n.created_at DESC`,
-      [req.tenantId]
-    );
+    `;
+    const params = [req.tenantId];
+
+    if (isPortalOnlyUser(req)) {
+      if (req.user.roles.includes('parent')) {
+        const childBatches = await db.query(
+          `SELECT DISTINCT s.batch_id
+           FROM parents p
+           JOIN student_parents sp ON sp.parent_id = p.id
+           JOIN students s ON s.id = sp.student_id
+           WHERE p.user_id = ? AND p.tenant_id = ? AND s.batch_id IS NOT NULL`,
+          [req.user.id, req.tenantId]
+        );
+        const batchIds = childBatches.map((r) => Number(r.batch_id));
+        if (batchIds.length > 0) {
+          sql += ` AND (n.audience IN ('all_parents', 'all') OR (n.audience = 'batch' AND n.batch_id IN (${batchIds.map(() => '?').join(',')})))`;
+          params.push(...batchIds);
+        } else {
+          sql += " AND n.audience IN ('all_parents', 'all')";
+        }
+      } else if (req.user.roles.includes('student')) {
+        const studentRow = await db.queryOne(
+          'SELECT batch_id FROM students WHERE user_id = ? AND tenant_id = ?',
+          [req.user.id, req.tenantId]
+        );
+        if (studentRow?.batch_id) {
+          sql += " AND (n.audience IN ('all_students', 'all') OR (n.audience = 'batch' AND n.batch_id = ?))";
+          params.push(studentRow.batch_id);
+        } else {
+          sql += " AND n.audience IN ('all_students', 'all')";
+        }
+      }
+    }
+
+    sql += ' ORDER BY n.created_at DESC';
+    const rows = await db.query(sql, params);
     res.json({ success: true, data: rows });
   })
 );

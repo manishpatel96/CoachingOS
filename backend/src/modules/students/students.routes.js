@@ -4,6 +4,7 @@ const db = require('../../config/database');
 const AppError = require('../../utils/AppError');
 const asyncHandler = require('../../utils/asyncHandler');
 const { optionalId } = require('../../utils/validators');
+const { isTeacherOnly, getTeacherBatchIds, assertTeacherBatchAccess } = require('../../utils/accessScope');
 const { authenticate } = require('../../middleware/authenticate');
 const { requirePermissions } = require('../../middleware/authorize');
 const { requireTenantContext } = require('../../middleware/tenantContext');
@@ -37,10 +38,21 @@ router.get(
       WHERE s.tenant_id = ?
     `;
     const params = [req.tenantId];
+    const teacherScoped = isTeacherOnly(req);
+    const teacherBatchIds = teacherScoped ? await getTeacherBatchIds(req) : [];
 
     if (batchId) {
+      if (teacherScoped && !teacherBatchIds.includes(Number(batchId))) {
+        throw new AppError('Forbidden: you can only view students in your assigned batches', 403, 'FORBIDDEN_BATCH_SCOPE');
+      }
       sql += ' AND s.batch_id = ?';
       params.push(Number(batchId));
+    } else if (teacherScoped) {
+      if (teacherBatchIds.length === 0) {
+        return res.json({ success: true, data: [] });
+      }
+      sql += ` AND s.batch_id IN (${teacherBatchIds.map(() => '?').join(',')})`;
+      params.push(...teacherBatchIds);
     }
     if (status) {
       sql += ' AND s.status = ?';
@@ -74,6 +86,7 @@ router.get(
       [studentId, req.tenantId]
     );
     if (!student) throw new AppError('Student not found', 404, 'NOT_FOUND');
+    await assertTeacherBatchAccess(req, student.batch_id);
 
     const parents = await db.query(
       `SELECT p.*, sp.relationship, sp.is_primary
@@ -155,11 +168,19 @@ router.patch(
     });
     const body = schema.parse(req.body);
 
-    const existing = await db.queryOne('SELECT id FROM students WHERE id = ? AND tenant_id = ?', [
+    const existing = await db.queryOne('SELECT id, batch_id FROM students WHERE id = ? AND tenant_id = ?', [
       studentId,
       req.tenantId,
     ]);
     if (!existing) throw new AppError('Student not found', 404, 'NOT_FOUND');
+    await assertTeacherBatchAccess(req, existing.batch_id);
+    if (body.batch_id) {
+      const targetBatch = await db.queryOne('SELECT id FROM batches WHERE id = ? AND tenant_id = ?', [
+        body.batch_id,
+        req.tenantId,
+      ]);
+      if (!targetBatch) throw new AppError('Target batch not found in your institute', 400, 'INVALID_BATCH');
+    }
 
     await db.query(
       `UPDATE students
@@ -306,6 +327,13 @@ async function buildStudentDashboardData(tenantId, studentId) {
 portalRouter.get(
   '/parent',
   asyncHandler(async (req, res) => {
+    const canPreview = req.user.roles.some((r) =>
+      ['super_admin', 'institute_owner', 'branch_admin', 'receptionist', 'teacher'].includes(r)
+    );
+    if (!req.user.roles.includes('parent') && !canPreview) {
+      throw new AppError('Forbidden: Parent portal access required', 403, 'FORBIDDEN_ROLE');
+    }
+
     let children = [];
     if (req.user.roles.includes('parent')) {
       children = await db.query(
@@ -314,11 +342,21 @@ portalRouter.get(
          JOIN student_parents sp ON sp.parent_id = p.id
          JOIN students s ON s.id = sp.student_id
          LEFT JOIN batches b ON b.id = s.batch_id
-         WHERE p.user_id = ? AND s.tenant_id = ?`,
-        [req.user.id, req.tenantId]
+         WHERE p.user_id = ? AND p.tenant_id = ? AND s.tenant_id = ?`,
+        [req.user.id, req.tenantId, req.tenantId]
       );
-    } else if (req.user.roles.some((r) => ['institute_owner', 'branch_admin', 'receptionist', 'teacher'].includes(r))) {
-      // Allow staff previewing Parent Dashboard for a student
+    } else if (isTeacherOnly(req)) {
+      const teacherBatches = await getTeacherBatchIds(req);
+      if (teacherBatches.length > 0) {
+        children = await db.query(
+          `SELECT s.id, s.name, s.enrollment_id, b.name AS batch_name
+           FROM students s LEFT JOIN batches b ON b.id = s.batch_id
+           WHERE s.tenant_id = ? AND s.batch_id IN (${teacherBatches.map(() => '?').join(',')})
+           ORDER BY s.id ASC LIMIT 10`,
+          [req.tenantId, ...teacherBatches]
+        );
+      }
+    } else {
       children = await db.query(
         `SELECT s.id, s.name, s.enrollment_id, b.name AS batch_name
          FROM students s LEFT JOIN batches b ON b.id = s.batch_id
@@ -327,12 +365,19 @@ portalRouter.get(
       );
     }
 
+    const requestedChildId = req.query.studentId ? Number(req.query.studentId) : null;
+    if (requestedChildId) {
+      const ownsChild = children.some((c) => Number(c.id) === requestedChildId);
+      if (!ownsChild) {
+        throw new AppError('Forbidden: you are not authorized to view this student record', 403, 'FORBIDDEN');
+      }
+    }
+
     if (children.length === 0) {
       return res.json({ success: true, data: { children: [], activeDashboard: null } });
     }
 
-    const requestedChildId = req.query.studentId ? Number(req.query.studentId) : children[0].id;
-    const validChild = children.find((c) => Number(c.id) === requestedChildId) || children[0];
+    const validChild = (requestedChildId && children.find((c) => Number(c.id) === requestedChildId)) || children[0];
     const activeDashboard = await buildStudentDashboardData(req.tenantId, validChild.id);
 
     res.json({
@@ -349,16 +394,47 @@ portalRouter.get(
 portalRouter.get(
   '/student',
   asyncHandler(async (req, res) => {
-    let studentRow = await db.queryOne(
-      'SELECT id FROM students WHERE user_id = ? AND tenant_id = ?',
-      [req.user.id, req.tenantId]
+    const canPreview = req.user.roles.some((r) =>
+      ['super_admin', 'institute_owner', 'branch_admin', 'teacher'].includes(r)
     );
-    if (!studentRow && req.user.roles.some((r) => ['institute_owner', 'branch_admin', 'teacher'].includes(r))) {
+    if (!req.user.roles.includes('student') && !canPreview) {
+      throw new AppError('Forbidden: Student portal access required', 403, 'FORBIDDEN_ROLE');
+    }
+
+    let studentRow = null;
+    if (req.user.roles.includes('student')) {
+      studentRow = await db.queryOne(
+        'SELECT id FROM students WHERE user_id = ? AND tenant_id = ?',
+        [req.user.id, req.tenantId]
+      );
+      if (req.query.studentId && studentRow && Number(req.query.studentId) !== Number(studentRow.id)) {
+        throw new AppError('Forbidden: students can only access their own portal', 403, 'FORBIDDEN');
+      }
+    } else if (isTeacherOnly(req)) {
+      const teacherBatches = await getTeacherBatchIds(req);
+      const targetId = req.query.studentId ? Number(req.query.studentId) : null;
+      if (teacherBatches.length === 0) {
+        throw new AppError('No students assigned to your batches', 403, 'FORBIDDEN_BATCH_SCOPE');
+      }
+      if (targetId) {
+        studentRow = await db.queryOne(
+          `SELECT id FROM students WHERE id = ? AND tenant_id = ? AND batch_id IN (${teacherBatches.map(() => '?').join(',')})`,
+          [targetId, req.tenantId, ...teacherBatches]
+        );
+        if (!studentRow) throw new AppError('Forbidden: student is outside your assigned batches', 403, 'FORBIDDEN_BATCH_SCOPE');
+      } else {
+        studentRow = await db.queryOne(
+          `SELECT id FROM students WHERE tenant_id = ? AND batch_id IN (${teacherBatches.map(() => '?').join(',')}) ORDER BY id ASC LIMIT 1`,
+          [req.tenantId, ...teacherBatches]
+        );
+      }
+    } else {
       const targetId = req.query.studentId ? Number(req.query.studentId) : null;
       studentRow = targetId
         ? await db.queryOne('SELECT id FROM students WHERE id = ? AND tenant_id = ?', [targetId, req.tenantId])
         : await db.queryOne('SELECT id FROM students WHERE tenant_id = ? ORDER BY id ASC LIMIT 1', [req.tenantId]);
     }
+
     if (!studentRow) {
       throw new AppError('No linked student profile found', 404, 'STUDENT_PROFILE_NOT_FOUND');
     }

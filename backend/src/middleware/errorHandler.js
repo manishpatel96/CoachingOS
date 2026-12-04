@@ -29,12 +29,13 @@ function redactObject(obj) {
 
 function errorHandler(err, req, res, _next) {
   if (err instanceof ZodError) {
+    const issues = err.issues || err.errors || [];
     return res.status(400).json({
       success: false,
       code: 'VALIDATION_ERROR',
       message: 'Validation failed',
-      errors: err.errors.map((e) => ({
-        field: e.path.join('.'),
+      errors: issues.map((e) => ({
+        field: Array.isArray(e.path) ? e.path.join('.') : '',
         message: e.message,
       })),
     });

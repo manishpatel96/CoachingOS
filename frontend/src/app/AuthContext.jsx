@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
+import React, { createContext, useContext, useEffect, useState, useCallback, useRef } from 'react';
 import api, { clearLegacyTokenStorage } from '../services/api';
 
 const AuthContext = createContext(null);
@@ -6,13 +6,16 @@ const AuthContext = createContext(null);
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
+  const hadSessionRef = useRef(false);
 
   const fetchMe = useCallback(async () => {
     try {
       const res = await api.get('/auth/me');
+      hadSessionRef.current = true;
       setUser(res.data.data);
       return res.data.data;
     } catch {
+      hadSessionRef.current = false;
       setUser(null);
       return null;
     } finally {
@@ -23,11 +26,21 @@ export function AuthProvider({ children }) {
   useEffect(() => {
     clearLegacyTokenStorage();
     fetchMe();
+
+    const onSessionExpired = () => {
+      if (hadSessionRef.current) {
+        hadSessionRef.current = false;
+        setUser(null);
+      }
+    };
+    window.addEventListener('coachingos:session-expired', onSessionExpired);
+    return () => window.removeEventListener('coachingos:session-expired', onSessionExpired);
   }, [fetchMe]);
 
   const login = async (email, password) => {
     const res = await api.post('/auth/login', { email, password, deviceType: 'web' });
     const { user: u } = res.data.data;
+    hadSessionRef.current = true;
     setUser(u);
     return u;
   };
@@ -35,11 +48,13 @@ export function AuthProvider({ children }) {
   const registerInstitute = async (payload) => {
     const res = await api.post('/auth/register-institute', payload);
     const { user: u } = res.data.data;
+    hadSessionRef.current = true;
     setUser(u);
     return u;
   };
 
   const logout = async () => {
+    hadSessionRef.current = false;
     try {
       await api.post('/auth/logout', {});
     } catch {

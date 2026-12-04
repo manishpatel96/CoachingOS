@@ -7,6 +7,11 @@ const { generateMcqQuestions } = require('./aiGenerator');
 const { streamOnlineTestMarksheetPdf } = require('../../utils/pdfGenerator');
 const { optionalId } = require('../../utils/validators');
 const { decryptSecret, parseTenantSettings } = require('../../utils/crypto');
+const {
+  isTeacherOnly,
+  getTeacherBatchIds,
+  assertTeacherBatchAccess,
+} = require('../../utils/accessScope');
 const { getSandboxMessageStatus } = require('../../services/messagingService');
 const { authenticate } = require('../../middleware/authenticate');
 const { requirePermissions } = require('../../middleware/authorize');
@@ -15,35 +20,96 @@ const { requireTenantContext } = require('../../middleware/tenantContext');
 const router = express.Router();
 router.use(authenticate, requireTenantContext);
 
-// Helper: resolve current student ID for student or parent user
+// Helper: resolve current student ID for student, parent, or previewing staff
 async function resolveStudentIdForUser(req, requestedStudentId = null) {
   if (req.user.roles.includes('student')) {
-    const s = await db.queryOne('SELECT id FROM students WHERE user_id = ? AND tenant_id = ?', [
+    const s = await db.queryOne('SELECT id, batch_id FROM students WHERE user_id = ? AND tenant_id = ?', [
       req.user.id,
       req.tenantId,
     ]);
+    if (requestedStudentId && (!s || Number(requestedStudentId) !== Number(s.id))) {
+      throw new AppError('Forbidden: students can only access their own test records', 403, 'FORBIDDEN');
+    }
     return s?.id || null;
   }
   if (req.user.roles.includes('parent')) {
+    if (requestedStudentId) {
+      const linked = await db.queryOne(
+        `SELECT sp.student_id FROM parents p JOIN student_parents sp ON sp.parent_id = p.id
+         WHERE p.user_id = ? AND p.tenant_id = ? AND sp.student_id = ?`,
+        [req.user.id, req.tenantId, Number(requestedStudentId)]
+      );
+      if (!linked) {
+        throw new AppError('Forbidden: child is not linked to your parent account', 403, 'FORBIDDEN');
+      }
+      return linked.student_id;
+    }
     const row = await db.queryOne(
       `SELECT sp.student_id FROM parents p JOIN student_parents sp ON sp.parent_id = p.id
-       WHERE p.user_id = ? AND p.tenant_id = ? ${requestedStudentId ? 'AND sp.student_id = ?' : ''}
+       WHERE p.user_id = ? AND p.tenant_id = ?
        ORDER BY sp.is_primary DESC LIMIT 1`,
-      requestedStudentId ? [req.user.id, req.tenantId, Number(requestedStudentId)] : [req.user.id, req.tenantId]
+      [req.user.id, req.tenantId]
     );
     return row?.student_id || null;
   }
+
+  const canPreview = req.user.roles.some((r) =>
+    ['super_admin', 'institute_owner', 'branch_admin', 'teacher', 'receptionist'].includes(r)
+  );
+  if (!canPreview) {
+    throw new AppError('Forbidden: insufficient privileges for student test context', 403, 'FORBIDDEN_ROLE');
+  }
+
   if (requestedStudentId) {
-    const s = await db.queryOne('SELECT id FROM students WHERE id = ? AND tenant_id = ?', [
+    const s = await db.queryOne('SELECT id, batch_id FROM students WHERE id = ? AND tenant_id = ?', [
       Number(requestedStudentId),
       req.tenantId,
     ]);
-    return s?.id || null;
+    if (!s) return null;
+    await assertTeacherBatchAccess(req, s.batch_id);
+    return s.id;
   }
+
+  if (isTeacherOnly(req)) {
+    const teacherBatches = await getTeacherBatchIds(req);
+    if (!teacherBatches.length) return null;
+    const fallback = await db.queryOne(
+      `SELECT id FROM students WHERE tenant_id = ? AND batch_id IN (${teacherBatches.map(() => '?').join(',')}) ORDER BY id ASC LIMIT 1`,
+      [req.tenantId, ...teacherBatches]
+    );
+    return fallback?.id || null;
+  }
+
   const fallback = await db.queryOne('SELECT id FROM students WHERE tenant_id = ? ORDER BY id ASC LIMIT 1', [
     req.tenantId,
   ]);
   return fallback?.id || null;
+}
+
+async function verifyAttemptMutationAccess(req, attemptStudentId) {
+  if (req.user.roles.includes('student')) {
+    const own = await db.queryOne('SELECT id FROM students WHERE id = ? AND user_id = ? AND tenant_id = ?', [
+      attemptStudentId,
+      req.user.id,
+      req.tenantId,
+    ]);
+    if (!own) {
+      throw new AppError('Forbidden: you cannot modify another student\'s exam attempt', 403, 'FORBIDDEN');
+    }
+    return true;
+  }
+  if (req.user.roles.some((r) => ['super_admin', 'institute_owner', 'branch_admin'].includes(r))) {
+    return true;
+  }
+  if (req.user.roles.includes('teacher') && req.user.permissions.includes('exams.manage')) {
+    const st = await db.queryOne('SELECT batch_id FROM students WHERE id = ? AND tenant_id = ?', [
+      attemptStudentId,
+      req.tenantId,
+    ]);
+    await assertTeacherBatchAccess(req, st?.batch_id);
+    return true;
+  }
+  throw new AppError('Forbidden: only the student taking the test may modify this attempt', 403, 'FORBIDDEN');
 }
 
 // Helper: evaluate attempt & compute rank & dispatch parent WhatsApp result
@@ -340,17 +406,27 @@ router.get(
   '/',
   requirePermissions('exams.view'),
   asyncHandler(async (req, res) => {
-    const tests = await db.query(
-      `SELECT ot.*, b.name AS batch_name, c.name AS course_name,
+    let sql = `SELECT ot.*, b.name AS batch_name, c.name AS course_name,
         (SELECT COUNT(*) FROM online_test_questions otq WHERE otq.test_id = ot.id) AS question_count,
         (SELECT COUNT(*) FROM test_attempts ta WHERE ta.test_id = ot.id AND ta.status != 'in_progress') AS attempt_count
        FROM online_tests ot
        LEFT JOIN batches b ON b.id = ot.batch_id
        LEFT JOIN courses c ON c.id = ot.course_id
-       WHERE ot.tenant_id = ?
-       ORDER BY ot.created_at DESC`,
-      [req.tenantId]
-    );
+       WHERE ot.tenant_id = ?`;
+    const params = [req.tenantId];
+
+    if (isTeacherOnly(req)) {
+      const teacherBatches = await getTeacherBatchIds(req);
+      if (teacherBatches.length > 0) {
+        sql += ` AND (ot.batch_id IS NULL OR ot.batch_id IN (${teacherBatches.map(() => '?').join(',')}))`;
+        params.push(...teacherBatches);
+      } else {
+        sql += ' AND ot.batch_id IS NULL';
+      }
+    }
+
+    sql += ' ORDER BY ot.created_at DESC';
+    const tests = await db.query(sql, params);
     res.json({ success: true, data: tests });
   })
 );
@@ -377,6 +453,15 @@ router.post(
       question_ids: z.array(z.coerce.number()).min(1),
     });
     const body = schema.parse(req.body);
+
+    if (body.batch_id) {
+      const batch = await db.queryOne('SELECT id FROM batches WHERE id = ? AND tenant_id = ?', [
+        body.batch_id,
+        req.tenantId,
+      ]);
+      if (!batch) throw new AppError('Batch not found', 404, 'NOT_FOUND');
+      await assertTeacherBatchAccess(req, body.batch_id);
+    }
 
     const placeholders = body.question_ids.map(() => '?').join(',');
     const qRows = await db.query(
@@ -432,10 +517,18 @@ router.patch(
   '/:id/status',
   requirePermissions('exams.manage'),
   asyncHandler(async (req, res) => {
+    const testId = Number(req.params.id);
     const status = z.enum(['draft', 'scheduled', 'live', 'completed']).parse(req.body?.status);
+    const test = await db.queryOne('SELECT id, batch_id FROM online_tests WHERE id = ? AND tenant_id = ?', [
+      testId,
+      req.tenantId,
+    ]);
+    if (!test) throw new AppError('Test not found', 404, 'NOT_FOUND');
+    if (test.batch_id) await assertTeacherBatchAccess(req, test.batch_id);
+
     await db.query('UPDATE online_tests SET status = ? WHERE id = ? AND tenant_id = ?', [
       status,
-      Number(req.params.id),
+      testId,
       req.tenantId,
     ]);
     res.json({ success: true, message: `Test marked ${status}` });
@@ -468,6 +561,14 @@ router.get(
 router.post(
   '/:id/start',
   asyncHandler(async (req, res) => {
+    const canStart =
+      req.user.roles.includes('student') ||
+      req.user.permissions.includes('exams.view') ||
+      req.user.roles.includes('super_admin');
+    if (!canStart) {
+      throw new AppError('Forbidden: insufficient privileges to start test', 403, 'FORBIDDEN_ROLE');
+    }
+
     const testId = Number(req.params.id);
     const studentId = await resolveStudentIdForUser(req, req.body?.studentId);
     if (!studentId) throw new AppError('No student profile resolved for taking test', 400, 'NO_STUDENT');
@@ -477,6 +578,16 @@ router.post(
       [testId, req.tenantId, 'live', 'completed']
     );
     if (!test) throw new AppError('Online test is not currently active', 404, 'TEST_NOT_LIVE');
+
+    if (req.user.roles.includes('student') && test.batch_id) {
+      const stu = await db.queryOne('SELECT batch_id FROM students WHERE id = ? AND tenant_id = ?', [
+        studentId,
+        req.tenantId,
+      ]);
+      if (stu?.batch_id && Number(stu.batch_id) !== Number(test.batch_id)) {
+        throw new AppError('Forbidden: this test is assigned to another batch', 403, 'FORBIDDEN_BATCH_SCOPE');
+      }
+    }
 
     let attempt = await db.queryOne(
       'SELECT * FROM test_attempts WHERE test_id = ? AND student_id = ? AND tenant_id = ?',
@@ -552,7 +663,9 @@ router.post(
       attemptId,
       req.tenantId,
     ]);
-    if (!attempt || attempt.status !== 'in_progress') {
+    if (!attempt) throw new AppError('Attempt not found', 404, 'NOT_FOUND');
+    await verifyAttemptMutationAccess(req, attempt.student_id);
+    if (attempt.status !== 'in_progress') {
       throw new AppError('Attempt already submitted or closed', 400, 'ATTEMPT_CLOSED');
     }
 
@@ -585,7 +698,9 @@ router.post(
       attemptId,
       req.tenantId,
     ]);
-    if (!attempt || attempt.status !== 'in_progress') {
+    if (!attempt) throw new AppError('Attempt not found', 404, 'NOT_FOUND');
+    await verifyAttemptMutationAccess(req, attempt.student_id);
+    if (attempt.status !== 'in_progress') {
       return res.json({ success: true, data: { ignored: true } });
     }
 
@@ -638,6 +753,13 @@ router.post(
   '/attempts/:attemptId/submit',
   asyncHandler(async (req, res) => {
     const attemptId = Number(req.params.attemptId);
+    const attempt = await db.queryOne('SELECT id, student_id FROM test_attempts WHERE id = ? AND tenant_id = ?', [
+      attemptId,
+      req.tenantId,
+    ]);
+    if (!attempt) throw new AppError('Attempt not found', 404, 'NOT_FOUND');
+    await verifyAttemptMutationAccess(req, attempt.student_id);
+
     const result = await db.withTransaction((tx) => finalizeAttempt(tx, req.tenantId, attemptId, 'submitted'));
     res.json({ success: true, data: result });
   })
@@ -645,11 +767,26 @@ router.post(
 
 // Helper: enforce access on attempt results/marksheet
 async function verifyAttemptAccess(req, attemptStudentId) {
-  if (req.user.roles.some((r) => ['super_admin', 'institute_owner', 'branch_admin', 'teacher', 'receptionist'].includes(r))) {
+  if (req.user.roles.some((r) => ['super_admin', 'institute_owner', 'branch_admin', 'receptionist'].includes(r))) {
     return true;
   }
-  const resolved = await resolveStudentIdForUser(req, attemptStudentId);
-  return Number(resolved) === Number(attemptStudentId);
+  if (req.user.roles.includes('teacher')) {
+    const st = await db.queryOne('SELECT batch_id FROM students WHERE id = ? AND tenant_id = ?', [
+      attemptStudentId,
+      req.tenantId,
+    ]);
+    const allowedBatches = await getTeacherBatchIds(req);
+    return Boolean(st && allowedBatches.includes(Number(st.batch_id)));
+  }
+  if (req.user.roles.includes('student') || req.user.roles.includes('parent')) {
+    try {
+      const resolved = await resolveStudentIdForUser(req, attemptStudentId);
+      return Number(resolved) === Number(attemptStudentId);
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 // Attempt Result + Protected Answer Review
@@ -751,6 +888,7 @@ router.get(
       req.tenantId,
     ]);
     if (!test) throw new AppError('Test not found', 404, 'NOT_FOUND');
+    if (test.batch_id) await assertTeacherBatchAccess(req, test.batch_id);
 
     const attempts = await db.query(
       `SELECT ta.*, s.name AS student_name, s.enrollment_id, p.phone AS parent_phone
@@ -792,6 +930,7 @@ router.post(
       req.tenantId,
     ]);
     if (!test) throw new AppError('Test not found', 404, 'NOT_FOUND');
+    if (test.batch_id) await assertTeacherBatchAccess(req, test.batch_id);
 
     const attempts = await db.query(
       `SELECT ta.*, s.name AS student_name, s.enrollment_id, p.id AS parent_id, p.name AS parent_name, p.phone AS parent_phone
@@ -803,12 +942,13 @@ router.post(
       [testId, req.tenantId]
     );
 
+    const msgStatus = getSandboxMessageStatus();
     for (const a of attempts) {
       const msg = `Result Alert (${test.title}): ${a.student_name} scored ${a.score}/${a.max_score} (${a.percentage}%) — Rank #${a.rank_in_test}.`;
       await db.query(
         `INSERT INTO whatsapp_queue (tenant_id, student_id, parent_phone, parent_name, message_type, payload_text, status, provider_ref, sent_at)
-         VALUES (?, ?, ?, ?, 'test_result', ?, 'sent', ?, NOW())`,
-        [req.tenantId, a.student_id, a.parent_phone || '', a.parent_name || 'Parent', msg, `WA-BULK-${a.id}`]
+         VALUES (?, ?, ?, ?, 'test_result', ?, ?, ?, ${msgStatus === 'sent' ? 'NOW()' : 'NULL'})`,
+        [req.tenantId, a.student_id, a.parent_phone || '', a.parent_name || 'Parent', msg, msgStatus, `WA-BULK-${a.id}`]
       );
       await db.query('UPDATE test_attempts SET whatsapp_sent = 1 WHERE id = ?', [a.id]);
     }

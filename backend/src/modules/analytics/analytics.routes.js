@@ -1,6 +1,7 @@
 const express = require('express');
 const db = require('../../config/database');
 const asyncHandler = require('../../utils/asyncHandler');
+const { isTeacherOnly, getTeacherBatchIds, requireStaff } = require('../../utils/accessScope');
 const { streamAnalyticsSummaryPdf } = require('../../utils/pdfGenerator');
 const { authenticate } = require('../../middleware/authenticate');
 const { requirePermissions } = require('../../middleware/authorize');
@@ -225,6 +226,7 @@ async function computeReportsPayload(tenantId, period = 'monthly') {
 // GET /api/v1/analytics/dashboard
 router.get(
   '/dashboard',
+  requireStaff,
   asyncHandler(async (req, res) => {
     const reports = await computeReportsPayload(req.tenantId, 'monthly');
     const recentEnquiries = await db.query(
@@ -318,22 +320,39 @@ router.get(
 // GET /api/v1/analytics/search?q=...
 router.get(
   '/search',
+  requireStaff,
   asyncHandler(async (req, res) => {
     const q = String(req.query.q || '').trim();
     if (!q) return res.json({ success: true, data: { students: [], batches: [], assignments: [] } });
     const like = `%${q}%`;
 
-    const students = await db.query(
-      'SELECT id, enrollment_id, name, phone FROM students WHERE tenant_id = ? AND (name LIKE ? OR enrollment_id LIKE ? OR phone LIKE ?) LIMIT 5',
-      [req.tenantId, like, like, like]
-    );
+    const teacherScoped = isTeacherOnly(req);
+    const teacherBatches = teacherScoped ? await getTeacherBatchIds(req) : [];
+    const batchClause = teacherScoped
+      ? teacherBatches.length
+        ? ` AND batch_id IN (${teacherBatches.map(() => '?').join(',')})`
+        : ' AND 1=0'
+      : '';
+    const batchIdClause = teacherScoped
+      ? teacherBatches.length
+        ? ` AND id IN (${teacherBatches.map(() => '?').join(',')})`
+        : ' AND 1=0'
+      : '';
+
+    const canStudents = req.user.permissions.includes('students.view') || req.user.roles.includes('super_admin');
+    const students = canStudents
+      ? await db.query(
+          `SELECT id, enrollment_id, name, phone FROM students WHERE tenant_id = ?${batchClause} AND (name LIKE ? OR enrollment_id LIKE ? OR phone LIKE ?) LIMIT 5`,
+          [req.tenantId, ...teacherBatches, like, like, like]
+        )
+      : [];
     const batches = await db.query(
-      'SELECT id, code, name, timing_label FROM batches WHERE tenant_id = ? AND (name LIKE ? OR code LIKE ?) LIMIT 5',
-      [req.tenantId, like, like]
+      `SELECT id, code, name, timing_label FROM batches WHERE tenant_id = ?${batchIdClause} AND (name LIKE ? OR code LIKE ?) LIMIT 5`,
+      [req.tenantId, ...teacherBatches, like, like]
     );
     const assignments = await db.query(
-      'SELECT id, title, subject, due_date FROM assignments WHERE tenant_id = ? AND (title LIKE ? OR subject LIKE ?) LIMIT 5',
-      [req.tenantId, like, like]
+      `SELECT id, title, subject, due_date FROM assignments WHERE tenant_id = ?${batchClause} AND (title LIKE ? OR subject LIKE ?) LIMIT 5`,
+      [req.tenantId, ...teacherBatches, like, like]
     );
 
     res.json({ success: true, data: { students, batches, assignments } });

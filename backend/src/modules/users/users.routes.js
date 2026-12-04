@@ -9,6 +9,7 @@ const { hashToken } = require('../../utils/jwt');
 const { sendAccountInvite } = require('../../services/messagingService');
 const { recordAuditLog } = require('../../utils/audit');
 const { optionalId } = require('../../utils/validators');
+const { requireStaff } = require('../../utils/accessScope');
 const { authenticate } = require('../../middleware/authenticate');
 const { requirePermissions } = require('../../middleware/authorize');
 const { requireTenantContext } = require('../../middleware/tenantContext');
@@ -45,9 +46,10 @@ router.get(
   })
 );
 
-// GET /api/v1/users/teachers (accessible by academics/attendance viewers)
+// GET /api/v1/users/teachers (accessible by staff academics/attendance viewers)
 router.get(
   '/teachers',
+  requireStaff,
   requirePermissions('academics.view'),
   asyncHandler(async (req, res) => {
     const teachers = await db.query(

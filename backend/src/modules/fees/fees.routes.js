@@ -193,6 +193,13 @@ router.post(
       description: z.string().optional(),
     });
     const body = schema.parse(req.body);
+    if (body.course_id) {
+      const course = await db.queryOne('SELECT id FROM courses WHERE id = ? AND tenant_id = ?', [
+        body.course_id,
+        req.tenantId,
+      ]);
+      if (!course) throw new AppError('Course not found in your institute', 400, 'INVALID_COURSE');
+    }
     const r = await db.query(
       `INSERT INTO fee_plans (tenant_id, course_id, name, total_amount, installments_count, description)
        VALUES (?, ?, ?, ?, ?, ?)`,
@@ -289,6 +296,14 @@ router.post(
         [body.student_id, req.tenantId]
       );
       if (!account) throw new AppError('Student fee account not found', 404, 'FEE_ACCOUNT_NOT_FOUND');
+
+      if (body.installment_id) {
+        const inst = await tx.queryOne(
+          'SELECT id FROM fee_installments WHERE id = ? AND student_fee_account_id = ? AND tenant_id = ?',
+          [body.installment_id, account.id, req.tenantId]
+        );
+        if (!inst) throw new AppError('Invalid installment for this student fee account', 400, 'INVALID_INSTALLMENT');
+      }
 
       const receiptNo = `RCPT-${Date.now().toString().slice(-7)}-${Math.floor(10 + Math.random() * 89)}`;
       const pRes = await tx.query(

@@ -30,6 +30,10 @@ const pool = mysql.createPool({
   ssl: buildSslConfig(),
 });
 
+pool.on('connection', (connection) => {
+  connection.query("SET time_zone = '+00:00'");
+});
+
 async function query(sql, params = []) {
   const [rows] = await pool.execute(sql, params);
   return rows;

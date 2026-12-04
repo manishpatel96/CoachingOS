@@ -212,6 +212,13 @@ router.post(
     if (!authUser || authUser.status !== 'active') {
       throw new AppError('Account inactive', 401, 'ACCOUNT_INACTIVE');
     }
+    if (authUser.tenant && authUser.tenant.status === 'suspended') {
+      await db.query('UPDATE refresh_tokens SET revoked_at = NOW() WHERE family_id = ? AND revoked_at IS NULL', [
+        record.family_id,
+      ]);
+      clearAuthCookies(res);
+      throw new AppError('Your coaching institute account is suspended', 403, 'TENANT_SUSPENDED');
+    }
 
     const newRefresh = generateRefreshTokenValue();
     const newHash = hashToken(newRefresh);
@@ -405,7 +412,7 @@ router.post(
   '/forgot-password',
   asyncHandler(async (req, res) => {
     const email = z.string().email().parse(req.body?.email).trim().toLowerCase();
-    const user = await db.queryOne('SELECT id, email FROM users WHERE email = ?', [email]);
+    const user = await db.queryOne("SELECT id, email FROM users WHERE email = ? AND status = 'active'", [email]);
     let previewResetToken = null;
 
     if (user) {

@@ -53,8 +53,11 @@ api.interceptors.response.use(
         }
         await refreshPromise;
         return api(original);
-      } catch {
-        return Promise.reject(error);
+      } catch (refreshErr) {
+        if (!original.url?.includes('/auth/me')) {
+          window.dispatchEvent(new CustomEvent('coachingos:session-expired'));
+        }
+        return Promise.reject(refreshErr);
       }
     }
     return Promise.reject(error);
