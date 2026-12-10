@@ -59,9 +59,14 @@ npm run build
 # Outputs optimized chunks to frontend/dist/
 ```
 
+## 5. Deploy the API to Render with a Vercel Frontend
+The root `render.yaml` configures the API service to use `backend` as its root directory, where its `package.json` lives. Create or update the Render service from this Blueprint, then provide the `sync: false` secrets in Render's environment settings. Do not commit production secrets.
+
+After Render creates the API service, set Vercel's `VITE_API_URL` environment variable to `https://<your-render-service>.onrender.com/api/v1` and redeploy the frontend. The frontend and API are cross-site on their default hosting domains, so the Render config uses secure `SameSite=None` cookies. A custom frontend/API domain pair under the same site is preferable where available.
+
 ---
 
-## 5. Run with PM2 + Nginx + HTTPS
+## 6. Run with PM2 + Nginx + HTTPS
 ```bash
 sudo mkdir -p /var/log/coachingos
 pm2 start deploy/ecosystem.config.cjs --env production
@@ -72,7 +77,7 @@ Install `deploy/nginx/coachingos.conf` into `/etc/nginx/sites-available/coaching
 
 ---
 
-## 6. Automated MySQL Backups & Restore Verification
+## 7. Automated MySQL Backups & Restore Verification
 
 ### Backup Credentials (`/root/.my.cnf`, chmod `600`)
 ```ini
