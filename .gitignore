@@ -17,3 +17,5 @@ npm-debug.log*
 Thumbs.db
 backups/
 backend/uploads/
+docs
+deploy
