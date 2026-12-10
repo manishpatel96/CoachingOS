@@ -40,8 +40,10 @@ export default function ActivateAccountPage() {
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
-      <div className="w-full max-w-md rounded-3xl bg-white border border-slate-200 shadow-xl p-8 space-y-6">
+    <div className="relative min-h-screen brand-hero-bg flex items-center justify-center p-6 overflow-hidden">
+      <div className="animate-orb absolute -top-24 -left-16 h-72 w-72 rounded-full bg-white/10 blur-3xl pointer-events-none" />
+      <div className="animate-orb absolute -bottom-24 right-0 h-80 w-80 rounded-full bg-emerald-400/15 blur-3xl pointer-events-none" style={{ animationDelay: '-4s' }} />
+      <div className="relative z-10 w-full max-w-md rounded-3xl bg-white/96 backdrop-blur-md border border-white/70 shadow-2xl p-8 space-y-6 animate-scale-in">
         <div className="flex items-center gap-3">
           <div className="h-11 w-11 rounded-2xl bg-gradient-to-br from-blue-600 to-indigo-700 text-white flex items-center justify-center shadow-md">
             <KeyRound className="h-5 w-5" />

@@ -3,7 +3,7 @@ import { Award, Plus, Download, CheckCircle2, ClipboardEdit, Trophy } from 'luci
 import api, { downloadProtectedFile } from '../services/api';
 import { useToast } from '../components/ui/Toast';
 import { useAuth } from '../app/AuthContext';
-import { Button, Card, CardContent, CardHeader, CardTitle, Badge, Modal, Input, Select } from '../components/ui/Primitives';
+import { Button, Card, CardContent, CardHeader, CardTitle, Badge, Modal, Input, Select, PageHero } from '../components/ui/Primitives';
 
 export default function ExamsPage() {
   const { toast } = useToast();
@@ -118,24 +118,32 @@ export default function ExamsPage() {
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-extrabold text-slate-900 flex items-center gap-2">
-            <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-purple-600 to-violet-600 text-white shadow-sm">
-              <Award className="h-4 w-4" />
-            </span>
-            Examination &amp; Result Engine
-          </h1>
-          <p className="text-xs text-slate-500 mt-0.5">
-            Create exams, enter subject marks, compute ranks automatically, and generate Rank Card PDFs
-          </p>
-        </div>
-        {canManage && (
-          <Button size="sm" onClick={() => { setForm({ ...form, batch_id: batches[0]?.id || '' }); setCreateOpen(true); }}>
-            <Plus className="h-4 w-4" /> Create Exam
-          </Button>
-        )}
-      </div>
+      <PageHero
+        badge="Offline Examination & Rank Engine"
+        icon={Award}
+        title="Examinations,"
+        highlight="Marks & Rank Cards"
+        subtitle="Schedule multi-subject exams, enter student marks rapidly, auto-calculate toppers and grades, and download Rank Card PDFs."
+        pills={[
+          { label: 'Exams', value: exams.length, className: 'text-cyan-200' },
+          { label: 'Published', value: exams.filter((e) => e.status === 'published').length, className: 'text-emerald-200' },
+          { label: 'Ranked Students', value: results.length, className: 'text-amber-200' },
+        ]}
+        actions={
+          canManage && (
+            <Button
+              size="sm"
+              className="btn-shine shadow-lg"
+              onClick={() => {
+                setForm({ ...form, batch_id: batches[0]?.id || '' });
+                setCreateOpen(true);
+              }}
+            >
+              <Plus className="h-4 w-4" /> Create Exam
+            </Button>
+          )
+        }
+      />
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         <div className="lg:col-span-5 space-y-3">
@@ -225,7 +233,15 @@ export default function ExamsPage() {
                             <td className="py-2.5 pr-3 font-medium">{r.percentage}% ({r.grade})</td>
                             <td className="py-2.5 pr-3"><Badge tone={r.result_status === 'pass' ? 'emerald' : 'rose'}>{r.result_status}</Badge></td>
                             <td className="py-2.5 text-right">
-                              <Button size="xs" variant="outline" onClick={() => downloadProtectedFile(`/exams/${r.exam_id}/students/${r.student_id}/rank-card.pdf`, `RankCard-${r.enrollment_id}.pdf`)}>
+                              <Button
+                                size="xs"
+                                variant="outline"
+                                onClick={() =>
+                                  downloadProtectedFile(`/exams/${r.exam_id}/students/${r.student_id}/rank-card.pdf`, `RankCard-${r.enrollment_id}.pdf`).catch(
+                                    () => toast('Failed to download Rank Card PDF', 'error')
+                                  )
+                                }
+                              >
                                 <Download className="h-3.5 w-3.5" /> PDF
                               </Button>
                             </td>
@@ -245,7 +261,7 @@ export default function ExamsPage() {
         </div>
       </div>
 
-      <Modal open={createOpen} onClose={() => setCreateOpen(false)} title="Create New Exam">
+      <Modal open={createOpen} onClose={() => setCreateOpen(false)} title="Create New Exam" icon={Award} badge="Exam Scheduler">
         <form onSubmit={createExam} className="space-y-4">
           <Input label="Exam Title *" value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} required />
           <div className="grid sm:grid-cols-3 gap-3">
@@ -270,7 +286,7 @@ export default function ExamsPage() {
         </form>
       </Modal>
 
-      <Modal open={Boolean(marksEditor)} onClose={() => setMarksEditor(null)} title={`Marks Entry: ${marksEditor?.exam?.title || ''}`} size="xl">
+      <Modal open={Boolean(marksEditor)} onClose={() => setMarksEditor(null)} title={`Marks Entry: ${marksEditor?.exam?.title || ''}`} size="xl" icon={ClipboardEdit} badge="Score Sheet">
         {marksEditor && (
           <div className="space-y-4">
             <div className="overflow-x-auto">

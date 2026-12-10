@@ -1,6 +1,8 @@
+const http = require('http');
 const app = require('./app');
 const env = require('./config/env');
 const db = require('./config/database');
+const { initSocketServer } = require('./realtime/socketServer');
 
 async function startServer() {
   if (env.isProduction) {
@@ -17,8 +19,11 @@ async function startServer() {
     }
   }
 
-  app.listen(env.port, () => {
-    console.log(`CoachingOS API (${env.nodeEnv}) running on port ${env.port}`);
+  const httpServer = http.createServer(app);
+  initSocketServer(httpServer);
+
+  httpServer.listen(env.port, () => {
+    console.log(`CoachingOS API + Socket.IO (${env.nodeEnv}) running on port ${env.port}`);
   });
 }
 

@@ -23,6 +23,9 @@ const SettingsPage = lazy(() => import('./pages/SettingsPage'));
 const AiTestsPage = lazy(() => import('./pages/AiTestsPage'));
 const TakeTestPage = lazy(() => import('./pages/TakeTestPage'));
 const WhiteLabelAppPage = lazy(() => import('./pages/WhiteLabelAppPage'));
+const InstituteWebsitePage = lazy(() => import('./pages/InstituteWebsitePage'));
+const FacultyDashboardPage = lazy(() => import('./pages/FacultyDashboardPage'));
+const ChatPage = lazy(() => import('./pages/ChatPage'));
 
 const STAFF_ROLES = ['institute_owner', 'branch_admin', 'receptionist', 'teacher', 'accountant'];
 
@@ -35,14 +38,16 @@ function PageLoader() {
 }
 
 function ProtectedRoute({ children, roles, permission, anyPermission }) {
-  const { user, loading, hasRole, hasPermission } = useAuth();
+  const { user, loading, justLoggedOut, hasRole, hasPermission } = useAuth();
   const location = useLocation();
 
   if (loading) {
     return <PageLoader />;
   }
 
-  if (!user) return <Navigate to="/login" state={{ from: location.pathname }} replace />;
+  if (!user) {
+    return <Navigate to="/login" state={justLoggedOut ? null : { from: location.pathname }} replace />;
+  }
 
   if (roles && !hasRole(...roles)) {
     return <Navigate to="/" replace />;
@@ -66,6 +71,13 @@ function HomeRedirect() {
   if (user.roles?.includes('super_admin')) return <Navigate to="/platform" replace />;
   if (user.roles?.includes('parent')) return <Navigate to="/parent-portal" replace />;
   if (user.roles?.includes('student')) return <Navigate to="/student-portal" replace />;
+  if (
+    user.roles?.includes('teacher') &&
+    !user.roles?.includes('institute_owner') &&
+    !user.roles?.includes('branch_admin')
+  ) {
+    return <Navigate to="/faculty-dashboard" replace />;
+  }
   return <Navigate to="/dashboard" replace />;
 }
 
@@ -80,6 +92,7 @@ export default function App() {
               <Route path="/activate-account" element={<ActivateAccountPage />} />
               <Route path="/apply/:tenantSlug" element={<PublicAdmissionPage />} />
               <Route path="/app/:tenantSlug" element={<WhiteLabelAppPage />} />
+              <Route path="/site/:tenantSlug" element={<InstituteWebsitePage />} />
               <Route path="/" element={<HomeRedirect />} />
 
               <Route
@@ -95,6 +108,22 @@ export default function App() {
                 element={
                   <ProtectedRoute roles={STAFF_ROLES}>
                     <DashboardPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/faculty-dashboard"
+                element={
+                  <ProtectedRoute roles={['teacher', 'institute_owner', 'branch_admin']}>
+                    <FacultyDashboardPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/chat"
+                element={
+                  <ProtectedRoute roles={['student', 'teacher', 'institute_owner', 'branch_admin']}>
+                    <ChatPage />
                   </ProtectedRoute>
                 }
               />

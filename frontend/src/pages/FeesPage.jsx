@@ -16,6 +16,7 @@ import {
   Modal,
   Input,
   Select,
+  PageHero,
   formatINR,
 } from '../components/ui/Primitives';
 
@@ -74,6 +75,10 @@ export default function FeesPage() {
 
   const handleCollectFee = async (e) => {
     e.preventDefault();
+    if (!collectForm.student_id) {
+      toast('Please select a student account first', 'error');
+      return;
+    }
     try {
       const res = await api.post('/fees/collect', collectForm);
       toast(`Payment recorded! Receipt: ${res.data.data.receiptNo}`);
@@ -86,6 +91,10 @@ export default function FeesPage() {
   };
 
   const generateUpi = async (studentId, amount) => {
+    if (!studentId) {
+      toast('Please select a student first', 'error');
+      return;
+    }
     try {
       const res = await api.post('/fees/upi-intent', { student_id: studentId, amount: amount || 5000 });
       setUpiIntent(res.data.data);
@@ -145,42 +154,44 @@ export default function FeesPage() {
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-extrabold text-slate-900 flex items-center gap-2">
-            <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-amber-500 to-orange-600 text-white shadow-sm">
-              <IndianRupee className="h-4 w-4" />
-            </span>
-            Fees &amp; Payment Management
-          </h1>
-          <p className="text-xs text-slate-500 mt-0.5">
-            Installments, UPI/Razorpay payment verification, PDF receipts, reminders &amp; expenses
-          </p>
-        </div>
-        {canManage && (
-          <div className="flex flex-wrap gap-2">
-            <Button size="sm" variant="secondary" onClick={() => sendReminders()}>
-              <BellRing className="h-4 w-4 text-amber-600" /> Remind All Overdue
-            </Button>
-            <Button
-              size="sm"
-              onClick={() => {
-                const first = accounts.find((a) => Number(a.balance_due) > 0) || accounts[0];
-                setCollectForm({
-                  student_id: first?.student_id || '',
-                  amount: first ? Math.min(Number(first.balance_due || 6000), 12000) : 6000,
-                  payment_method: 'upi',
-                  transaction_ref: '',
-                  notes: 'Installment collection',
-                });
-                setCollectOpen(true);
-              }}
-            >
-              <Plus className="h-4 w-4" /> Collect Fee
-            </Button>
-          </div>
-        )}
-      </div>
+      <PageHero
+        badge="Finance, UPI & Receipts Desk"
+        icon={IndianRupee}
+        title="Fees, Installments"
+        highlight="& UPI Verification"
+        subtitle="Collect installment payments, verify parent UPI UTRs, issue GST-ready PDF receipts, dispatch fee reminders, and log expenses."
+        pills={[
+          { label: 'Accounts', value: accounts.length, className: 'text-cyan-200' },
+          { label: 'Collected', value: formatINR(totalPaid), className: 'text-emerald-200' },
+          { label: 'Pending Verify', value: pendingVerifications.length, className: 'text-amber-200' },
+        ]}
+        actions={
+          canManage && (
+            <>
+              <Button size="sm" variant="secondary" onClick={() => sendReminders()}>
+                <BellRing className="h-4 w-4 text-amber-600" /> Remind All Overdue
+              </Button>
+              <Button
+                size="sm"
+                className="btn-shine shadow-lg"
+                onClick={() => {
+                  const first = accounts.find((a) => Number(a.balance_due) > 0) || accounts[0];
+                  setCollectForm({
+                    student_id: first?.student_id || '',
+                    amount: first ? Math.min(Number(first.balance_due || 6000), 12000) : 6000,
+                    payment_method: 'upi',
+                    transaction_ref: '',
+                    notes: 'Installment collection',
+                  });
+                  setCollectOpen(true);
+                }}
+              >
+                <Plus className="h-4 w-4" /> Collect Fee
+              </Button>
+            </>
+          )
+        }
+      />
 
       {/* Financial Summary Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -322,7 +333,15 @@ export default function FeesPage() {
                         </div>
                       </td>
                       <td className="py-2.5 text-right">
-                        <Button size="xs" variant="outline" onClick={() => downloadProtectedFile(`/fees/payments/${p.id}/receipt.pdf`, `Receipt-${p.receipt_no}.pdf`)}>
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          onClick={() =>
+                            downloadProtectedFile(`/fees/payments/${p.id}/receipt.pdf`, `Receipt-${p.receipt_no}.pdf`).catch(() =>
+                              toast('Failed to download receipt PDF', 'error')
+                            )
+                          }
+                        >
                           <Download className="h-3.5 w-3.5" /> Receipt PDF
                         </Button>
                       </td>
@@ -377,9 +396,10 @@ export default function FeesPage() {
         </Card>
       )}
 
-      <Modal open={collectOpen} onClose={() => { setCollectOpen(false); setUpiIntent(null); }} title="Collect Fee &amp; Issue Receipt">
+      <Modal open={collectOpen} onClose={() => { setCollectOpen(false); setUpiIntent(null); }} title="Collect Fee & Issue Receipt" icon={IndianRupee} badge="Instant Receipt PDF">
         <form onSubmit={handleCollectFee} className="space-y-4">
           <Select label="Student *" value={collectForm.student_id} onChange={(e) => setCollectForm({ ...collectForm, student_id: e.target.value })}>
+            {!accounts.length && <option value="">No fee accounts found</option>}
             {accounts.map((a) => <option key={a.student_id} value={a.student_id}>{a.student_name} ({a.enrollment_id}) — Due: ₹{a.balance_due}</option>)}
           </Select>
           <div className="grid sm:grid-cols-2 gap-3">
@@ -415,7 +435,7 @@ export default function FeesPage() {
         </form>
       </Modal>
 
-      <Modal open={expenseOpen} onClose={() => setExpenseOpen(false)} title="Record Institute Expense" size="sm">
+      <Modal open={expenseOpen} onClose={() => setExpenseOpen(false)} title="Record Institute Expense" size="sm" icon={Wallet} badge="Expense Ledger">
         <form onSubmit={addExpense} className="space-y-3">
           <Input label="Category" value={expenseForm.category} onChange={(e) => setExpenseForm({ ...expenseForm, category: e.target.value })} required />
           <Input label="Title *" value={expenseForm.title} onChange={(e) => setExpenseForm({ ...expenseForm, title: e.target.value })} required />
@@ -425,7 +445,7 @@ export default function FeesPage() {
         </form>
       </Modal>
 
-      <Modal open={planOpen} onClose={() => setPlanOpen(false)} title="Create Fee Plan" size="sm">
+      <Modal open={planOpen} onClose={() => setPlanOpen(false)} title="Create Fee Plan" size="sm" icon={Plus} badge="Installment Template">
         <form onSubmit={createFeePlan} className="space-y-3">
           <Input label="Plan Name *" placeholder="e.g. NEET Crash Course Plan" value={planForm.name} onChange={(e) => setPlanForm({ ...planForm, name: e.target.value })} required />
           <Input label="Total Amount (INR) *" type="number" value={planForm.total_amount} onChange={(e) => setPlanForm({ ...planForm, total_amount: e.target.value })} required />

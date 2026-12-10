@@ -3,7 +3,7 @@ import { CalendarCheck, CheckCheck, Bell } from 'lucide-react';
 import api from '../services/api';
 import { useToast } from '../components/ui/Toast';
 import { useAuth } from '../app/AuthContext';
-import { Button, Card, CardContent, CardHeader, CardTitle, Badge, Select, Tabs } from '../components/ui/Primitives';
+import { Button, Card, CardContent, CardHeader, CardTitle, Badge, Select, Tabs, PageHero, EmptyState } from '../components/ui/Primitives';
 
 export default function AttendancePage() {
   const { toast } = useToast();
@@ -20,10 +20,13 @@ export default function AttendancePage() {
   const [monthlyRows, setMonthlyRows] = useState([]);
 
   useEffect(() => {
-    api.get('/institute/batches').then((res) => {
-      setBatches(res.data.data);
-      if (res.data.data?.[0]) setBatchId(String(res.data.data[0].id));
-    });
+    api
+      .get('/institute/batches')
+      .then((res) => {
+        setBatches(res.data.data || []);
+        if (res.data.data?.[0]) setBatchId(String(res.data.data[0].id));
+      })
+      .catch(() => toast('Failed to load batches', 'error'));
   }, []);
 
   const loadDaily = async () => {
@@ -84,27 +87,23 @@ export default function AttendancePage() {
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-extrabold text-slate-900 flex items-center gap-2">
-            <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-emerald-500 to-teal-600 text-white shadow-sm">
-              <CalendarCheck className="h-4 w-4" />
-            </span>
-            Attendance Management
-          </h1>
-          <p className="text-xs text-slate-500 mt-0.5">
-            Mark daily batch attendance with instant automated WhatsApp/SMS absent notifications to parents
-          </p>
-        </div>
-        {tab === 'daily' && (
-          <div className="flex flex-wrap gap-2">
-            <Badge tone="emerald">Present: {counts.present}</Badge>
-            <Badge tone="rose">Absent: {counts.absent}</Badge>
-            <Badge tone="amber">Late: {counts.late}</Badge>
-            <Badge tone="slate">Leave: {counts.leave}</Badge>
-          </div>
-        )}
-      </div>
+      <PageHero
+        badge="Daily Register & Parent Alerts"
+        icon={CalendarCheck}
+        title="Batch Attendance"
+        highlight="& Absent Notifications"
+        subtitle="Mark daily student attendance in one click and automatically send WhatsApp/SMS absence alerts to parents."
+        pills={
+          tab === 'daily'
+            ? [
+                { label: 'Present', value: counts.present, className: 'text-emerald-200' },
+                { label: 'Absent', value: counts.absent, className: 'text-rose-200' },
+                { label: 'Late', value: counts.late, className: 'text-amber-200' },
+                { label: 'Leave', value: counts.leave, className: 'text-cyan-200' },
+              ]
+            : [{ label: 'Tracked Students', value: monthlyRows.length, className: 'text-emerald-200' }]
+        }
+      />
 
       <Tabs
         active={tab}
@@ -145,7 +144,14 @@ export default function AttendancePage() {
         <Card>
           <CardHeader><CardTitle>Batch Roster ({roster.length} Students)</CardTitle></CardHeader>
           <CardContent className="divide-y divide-slate-100">
-            {roster.map((r) => (
+            {roster.length === 0 ? (
+              <EmptyState
+                icon={CalendarCheck}
+                title={batches.length === 0 ? 'No batches created yet' : 'No students enrolled in this batch yet'}
+                description="Create a batch or admit students to begin marking daily register attendance."
+              />
+            ) : (
+              roster.map((r) => (
               <div key={r.student_id} className="py-3 px-2 rounded-xl hover:bg-blue-50/30 transition-colors flex flex-wrap items-center justify-between gap-3 text-xs">
                 <div>
                   <div className="font-bold text-slate-900">
@@ -176,7 +182,8 @@ export default function AttendancePage() {
                   ))}
                 </div>
               </div>
-            ))}
+            ))
+            )}
           </CardContent>
         </Card>
       ) : (

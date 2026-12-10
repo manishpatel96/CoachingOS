@@ -193,31 +193,48 @@ export default function TakeTestPage() {
   };
 
   if (loading) return <PageSkeleton />;
-  if (!examData) return <Card className="p-10 text-center text-sm">Exam not accessible.</Card>;
+  if (!examData) {
+    return (
+      <Card className="p-10 text-center text-sm space-y-4">
+        <div className="text-slate-600 font-medium">Exam not accessible or not currently active.</div>
+        <div>
+          <Button variant="secondary" size="sm" onClick={() => navigate(-1)}>
+            <ArrowLeft className="h-4 w-4" /> Go Back
+          </Button>
+        </div>
+      </Card>
+    );
+  }
 
   // Evaluated Result View
   if (resultData) {
     const att = resultData.attempt;
     return (
       <div className="max-w-4xl mx-auto space-y-6 animate-fade-up">
-        <div className="rounded-3xl bg-gradient-to-r from-emerald-600 via-teal-600 to-blue-700 p-7 text-white shadow-xl flex flex-wrap items-center justify-between gap-4">
-          <div>
+        <div className="relative overflow-hidden rounded-3xl brand-hero-bg p-7 text-white shadow-2xl flex flex-wrap items-center justify-between gap-4">
+          <div className="animate-orb absolute -top-16 right-12 h-48 w-48 rounded-full bg-white/15 blur-3xl pointer-events-none" />
+          <div className="relative z-10">
             <Badge className="bg-white/20 text-white border-white/25 mb-2">
-              <CheckCircle2 className="h-3.5 w-3.5" /> Automatically Evaluated
+              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-300" /> Automatically Evaluated
             </Badge>
             <h1 className="text-2xl font-extrabold">{resultData.test.title}</h1>
             <p className="text-xs text-emerald-100 mt-1">
               Rank #{att.rank_in_test} • Score: {att.score} / {att.max_score} ({att.percentage}%)
             </p>
           </div>
-          <div className="flex flex-wrap gap-2">
+          <div className="relative z-10 flex flex-wrap gap-2">
             <Button
               variant="secondary"
-              onClick={() => downloadProtectedFile(`/tests/attempts/${att.id}/marksheet.pdf`, `Marksheet-${att.id}.pdf`)}
+              className="btn-shine shadow-md"
+              onClick={() =>
+                downloadProtectedFile(`/tests/attempts/${att.id}/marksheet.pdf`, `Marksheet-${att.id}.pdf`).catch(() =>
+                  toast('Failed to download marksheet PDF', 'error')
+                )
+              }
             >
               <Download className="h-4 w-4 text-blue-600" /> Download Marksheet PDF
             </Button>
-            <Button onClick={() => navigate(-1)} className="bg-white/20 border-white/25">
+            <Button onClick={() => navigate(-1)} className="bg-white/20 border-white/25 hover:bg-white/30">
               <ArrowLeft className="h-4 w-4" /> Back
             </Button>
           </div>
@@ -358,9 +375,11 @@ export default function TakeTestPage() {
           )}
 
           <div className="mt-6 pt-4 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
-            <Button variant="outline" size="sm" onClick={() => toggleReview(q.id)}>
-              <Flag className="h-3.5 w-3.5" /> {reviews[q?.id] ? 'Unmark Review' : 'Mark for Review'}
-            </Button>
+            {q && (
+              <Button variant="outline" size="sm" onClick={() => toggleReview(q.id)}>
+                <Flag className="h-3.5 w-3.5" /> {reviews[q.id] ? 'Unmark Review' : 'Mark for Review'}
+              </Button>
+            )}
             <div className="flex gap-2">
               <Button variant="secondary" size="sm" disabled={currentIdx === 0} onClick={() => setCurrentIdx((i) => i - 1)}>
                 <ChevronLeft className="h-4 w-4" /> Previous

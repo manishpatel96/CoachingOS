@@ -15,6 +15,7 @@ import {
   Input,
   Select,
   Textarea,
+  PageHero,
   PageSkeleton,
 } from '../components/ui/Primitives';
 
@@ -123,9 +124,13 @@ export default function AdmissionsPage() {
   };
 
   const updateVisitStatus = async (id, status, outcome = '') => {
-    await api.patch(`/admissions/visits/${id}`, { status, outcome: outcome || undefined });
-    toast(`Visit marked ${status}`);
-    loadData();
+    try {
+      await api.patch(`/admissions/visits/${id}`, { status, outcome: outcome || undefined });
+      toast(`Visit marked ${status}`);
+      loadData();
+    } catch (err) {
+      toast(err.response?.data?.message || 'Could not update visit', 'error');
+    }
   };
 
   const updateEnquiryStatus = async (id, status) => {
@@ -157,41 +162,42 @@ export default function AdmissionsPage() {
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-extrabold text-slate-900 flex items-center gap-2">
-            <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white shadow-sm">
-              <UserPlus className="h-4 w-4" />
-            </span>
-            Admissions, Enquiries &amp; Parent Visits
-          </h1>
-          <p className="text-xs text-slate-500 mt-0.5">
-            Track walk-in, website &amp; Instagram leads, manage parent visits, and confirm admissions
-          </p>
-        </div>
-        <div className="flex flex-wrap gap-2">
-          {user?.tenant?.slug && (
-            <a href={`/apply/${user.tenant.slug}`} target="_blank" rel="noreferrer">
-              <Button size="sm" variant="secondary">
-                <ExternalLink className="h-3.5 w-3.5" /> Public Online Form
-              </Button>
-            </a>
-          )}
-          {canManage && (
-            <>
-              <Button size="sm" variant="outline" onClick={() => setEnqOpen(true)}>
-                <Plus className="h-3.5 w-3.5" /> New Enquiry
-              </Button>
-              <Button size="sm" variant="outline" onClick={() => setVisitOpen(true)}>
-                <Calendar className="h-3.5 w-3.5" /> Schedule Visit
-              </Button>
-              <Button size="sm" onClick={() => setAdmitOpen(true)}>
-                <UserPlus className="h-3.5 w-3.5" /> Confirm Admission
-              </Button>
-            </>
-          )}
-        </div>
-      </div>
+      <PageHero
+        badge="Lead & Enrollment Pipeline"
+        icon={UserPlus}
+        title="Admissions, Enquiries"
+        highlight="& Parent Visits"
+        subtitle="Track walk-in, website & Instagram leads, manage parent counseling visits, and generate instant enrollment IDs."
+        pills={[
+          { label: 'Enquiries', value: enquiries.length, className: 'text-cyan-200' },
+          { label: 'Scheduled Visits', value: visits.filter((v) => v.status === 'scheduled').length, className: 'text-amber-200' },
+          { label: 'Admitted', value: enquiries.filter((e) => e.status === 'admitted').length, className: 'text-emerald-200' },
+        ]}
+        actions={
+          <>
+            {user?.tenant?.slug && (
+              <a href={`/apply/${user.tenant.slug}`} target="_blank" rel="noreferrer">
+                <Button size="sm" variant="secondary">
+                  <ExternalLink className="h-3.5 w-3.5 text-blue-600" /> Public Online Form
+                </Button>
+              </a>
+            )}
+            {canManage && (
+              <>
+                <Button size="sm" onClick={() => setEnqOpen(true)} className="bg-white/18 hover:bg-white/28 border-white/25 backdrop-blur-xs">
+                  <Plus className="h-3.5 w-3.5" /> New Enquiry
+                </Button>
+                <Button size="sm" onClick={() => setVisitOpen(true)} className="bg-white/18 hover:bg-white/28 border-white/25 backdrop-blur-xs">
+                  <Calendar className="h-3.5 w-3.5" /> Schedule Visit
+                </Button>
+                <Button size="sm" onClick={() => setAdmitOpen(true)} className="btn-shine shadow-lg">
+                  <UserPlus className="h-3.5 w-3.5" /> Confirm Admission
+                </Button>
+              </>
+            )}
+          </>
+        }
+      />
 
       <Tabs
         active={tab}
@@ -332,7 +338,7 @@ export default function AdmissionsPage() {
         </div>
       )}
 
-      <Modal open={enqOpen} onClose={() => setEnqOpen(false)} title="Log New Enquiry">
+      <Modal open={enqOpen} onClose={() => setEnqOpen(false)} title="Log New Enquiry" icon={Phone} badge="Lead Capture">
         <form onSubmit={createEnquiry} className="space-y-4">
           <div className="grid sm:grid-cols-2 gap-3">
             <Input label="Student Name *" value={enqForm.student_name} onChange={(e) => setEnqForm({ ...enqForm, student_name: e.target.value })} required />
@@ -359,7 +365,7 @@ export default function AdmissionsPage() {
         </form>
       </Modal>
 
-      <Modal open={visitOpen} onClose={() => setVisitOpen(false)} title="Schedule Parent Visit">
+      <Modal open={visitOpen} onClose={() => setVisitOpen(false)} title="Schedule Parent Visit" icon={Calendar} badge="Counseling">
         <form onSubmit={createVisit} className="space-y-4">
           <div className="grid sm:grid-cols-2 gap-3">
             <Input label="Parent Name *" value={visitForm.parent_name} onChange={(e) => setVisitForm({ ...visitForm, parent_name: e.target.value })} required />
@@ -376,7 +382,7 @@ export default function AdmissionsPage() {
         </form>
       </Modal>
 
-      <Modal open={admitOpen} onClose={() => setAdmitOpen(false)} title="Confirm Student Admission" subtitle="Generates Enrollment ID, Parent & Student portal logins, and Fee Installment schedule">
+      <Modal open={admitOpen} onClose={() => setAdmitOpen(false)} title="Confirm Student Admission" subtitle="Generates Enrollment ID, Parent & Student portal logins, and Fee Installment schedule" icon={UserPlus} badge="Instant Enrollment">
         <form onSubmit={confirmAdmission} className="space-y-4">
           <div className="grid sm:grid-cols-2 gap-3">
             <Input label="Student Name *" value={admitForm.student_name} onChange={(e) => setAdmitForm({ ...admitForm, student_name: e.target.value })} required />
@@ -392,6 +398,7 @@ export default function AdmissionsPage() {
               {batches.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
             </Select>
             <Select label="Fee Plan" value={admitForm.fee_plan_id} onChange={(e) => setAdmitForm({ ...admitForm, fee_plan_id: e.target.value })}>
+              <option value="">Default Course Fee</option>
               {feePlans.map((fp) => <option key={fp.id} value={fp.id}>{fp.name} (₹{fp.total_amount})</option>)}
             </Select>
             <Input label="Discount (INR)" type="number" value={admitForm.discount_amount} onChange={(e) => setAdmitForm({ ...admitForm, discount_amount: e.target.value })} />

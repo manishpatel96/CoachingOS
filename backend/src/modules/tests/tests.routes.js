@@ -1,6 +1,7 @@
 const express = require('express');
 const { z } = require('zod');
 const db = require('../../config/database');
+const env = require('../../config/env');
 const AppError = require('../../utils/AppError');
 const asyncHandler = require('../../utils/asyncHandler');
 const { generateMcqQuestions } = require('./aiGenerator');
@@ -315,6 +316,88 @@ router.post(
 );
 
 router.post(
+  '/questions/bulk',
+  requirePermissions('exams.manage'),
+  asyncHandler(async (req, res) => {
+    const bulkSchema = z.object({
+      questions: z.array(questionSchema).min(1).max(30),
+    });
+    const body = bulkSchema.parse(req.body);
+    const created = await db.withTransaction(async (tx) => {
+      const saved = [];
+      for (const q of body.questions) {
+        const ins = await tx.query(
+          `INSERT INTO question_bank (tenant_id, course_id, subject, topic, difficulty, question_text, option_a, option_b, option_c, option_d, correct_option, explanation, marks, negative_marks, source, created_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            req.tenantId,
+            q.course_id || null,
+            q.subject,
+            q.topic,
+            q.difficulty,
+            q.question_text,
+            q.option_a,
+            q.option_b,
+            q.option_c,
+            q.option_d,
+            q.correct_option,
+            q.explanation || null,
+            q.marks,
+            q.negative_marks,
+            q.source || 'ai_generated',
+            req.user.id,
+          ]
+        );
+        const row = await tx.queryOne('SELECT * FROM question_bank WHERE id = ?', [ins.insertId]);
+        saved.push(row);
+      }
+      return saved;
+    });
+    res.status(201).json({ success: true, data: created });
+  })
+);
+
+router.patch(
+  '/questions/:id',
+  requirePermissions('exams.manage'),
+  asyncHandler(async (req, res) => {
+    const qId = Number(req.params.id);
+    const existing = await db.queryOne('SELECT * FROM question_bank WHERE id = ? AND tenant_id = ?', [
+      qId,
+      req.tenantId,
+    ]);
+    if (!existing) throw new AppError('Question not found', 404, 'NOT_FOUND');
+
+    const body = questionSchema.partial().parse(req.body);
+    await db.query(
+      `UPDATE question_bank
+       SET subject = ?, topic = ?, difficulty = ?, question_text = ?,
+           option_a = ?, option_b = ?, option_c = ?, option_d = ?,
+           correct_option = ?, explanation = ?, marks = ?, negative_marks = ?
+       WHERE id = ? AND tenant_id = ?`,
+      [
+        body.subject ?? existing.subject,
+        body.topic ?? existing.topic,
+        body.difficulty ?? existing.difficulty,
+        body.question_text ?? existing.question_text,
+        body.option_a ?? existing.option_a,
+        body.option_b ?? existing.option_b,
+        body.option_c ?? existing.option_c,
+        body.option_d ?? existing.option_d,
+        body.correct_option ?? existing.correct_option,
+        body.explanation !== undefined ? body.explanation || null : existing.explanation,
+        body.marks ?? existing.marks,
+        body.negative_marks ?? existing.negative_marks,
+        qId,
+        req.tenantId,
+      ]
+    );
+    const updated = await db.queryOne('SELECT * FROM question_bank WHERE id = ?', [qId]);
+    res.json({ success: true, data: updated });
+  })
+);
+
+router.post(
   '/ai-generate',
   requirePermissions('exams.manage'),
   asyncHandler(async (req, res) => {
@@ -391,11 +474,32 @@ router.delete(
   '/questions/:id',
   requirePermissions('exams.manage'),
   asyncHandler(async (req, res) => {
-    await db.query('DELETE FROM question_bank WHERE id = ? AND tenant_id = ?', [
+    const r = await db.query('DELETE FROM question_bank WHERE id = ? AND tenant_id = ?', [
       Number(req.params.id),
       req.tenantId,
     ]);
+    if (!r.affectedRows) throw new AppError('Question not found', 404, 'NOT_FOUND');
     res.json({ success: true, message: 'Question deleted' });
+  })
+);
+
+router.get(
+  '/ai-jobs',
+  requirePermissions('exams.view'),
+  asyncHandler(async (req, res) => {
+    const jobs = await db.query(
+      `SELECT agj.*, u.name AS generated_by_name
+       FROM ai_generation_jobs agj
+       LEFT JOIN users u ON u.id = agj.user_id
+       WHERE agj.tenant_id = ?
+       ORDER BY agj.created_at DESC
+       LIMIT 15`,
+      [req.tenantId]
+    );
+    const tenant = await db.queryOne('SELECT settings_json FROM tenants WHERE id = ?', [req.tenantId]);
+    const settings = parseTenantSettings(tenant?.settings_json);
+    const hasGeminiKey = Boolean(decryptSecret(settings.geminiApiKey || '') || env.integrations.geminiApiKey);
+    res.json({ success: true, data: { jobs, hasGeminiKey } });
   })
 );
 
@@ -532,6 +636,50 @@ router.patch(
       req.tenantId,
     ]);
     res.json({ success: true, message: `Test marked ${status}` });
+  })
+);
+
+router.get(
+  '/:id/questions',
+  requirePermissions('exams.view'),
+  asyncHandler(async (req, res) => {
+    const testId = Number(req.params.id);
+    const test = await db.queryOne(
+      `SELECT ot.*, b.name AS batch_name
+       FROM online_tests ot
+       LEFT JOIN batches b ON b.id = ot.batch_id
+       WHERE ot.id = ? AND ot.tenant_id = ?`,
+      [testId, req.tenantId]
+    );
+    if (!test) throw new AppError('Test not found', 404, 'NOT_FOUND');
+    if (test.batch_id) await assertTeacherBatchAccess(req, test.batch_id);
+
+    const questions = await db.query(
+      `SELECT qb.*, otq.sort_order, otq.marks AS test_marks, otq.negative_marks AS test_negative_marks
+       FROM online_test_questions otq
+       JOIN question_bank qb ON qb.id = otq.question_id
+       WHERE otq.test_id = ? AND otq.tenant_id = ?
+       ORDER BY otq.sort_order ASC`,
+      [testId, req.tenantId]
+    );
+    res.json({ success: true, data: { test, questions } });
+  })
+);
+
+router.delete(
+  '/:id',
+  requirePermissions('exams.manage'),
+  asyncHandler(async (req, res) => {
+    const testId = Number(req.params.id);
+    const test = await db.queryOne('SELECT id, batch_id FROM online_tests WHERE id = ? AND tenant_id = ?', [
+      testId,
+      req.tenantId,
+    ]);
+    if (!test) throw new AppError('Test not found', 404, 'NOT_FOUND');
+    if (test.batch_id) await assertTeacherBatchAccess(req, test.batch_id);
+
+    await db.query('DELETE FROM online_tests WHERE id = ? AND tenant_id = ?', [testId, req.tenantId]);
+    res.json({ success: true, message: 'Online test deleted' });
   })
 );
 

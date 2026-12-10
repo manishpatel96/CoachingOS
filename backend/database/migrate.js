@@ -84,6 +84,74 @@ async function migrate() {
       "ALTER TABLE saas_invoices MODIFY COLUMN status ENUM('pending', 'pending_verification', 'paid', 'overdue') NOT NULL DEFAULT 'pending'"
     );
 
+    // Video Feature Parity: Public Website Upcoming Courses, Real PDF Study Notes & Faculty Profiles
+    await ensureColumn(connection, 'courses', 'course_status', "ENUM('ongoing', 'upcoming', 'completed') NOT NULL DEFAULT 'ongoing'");
+    await ensureColumn(connection, 'courses', 'start_date', 'DATE NULL');
+    await ensureColumn(connection, 'courses', 'highlights', 'TEXT NULL');
+    await ensureColumn(connection, 'courses', 'instructor_names', 'VARCHAR(255) NULL');
+
+    await ensureColumn(connection, 'library_resources', 'batch_id', 'BIGINT UNSIGNED NULL');
+    await ensureColumn(connection, 'library_resources', 'subject_name', 'VARCHAR(120) NULL');
+    await ensureColumn(connection, 'library_resources', 'uploaded_by', 'BIGINT UNSIGNED NULL');
+    await ensureColumn(connection, 'library_resources', 'file_path', 'VARCHAR(500) NULL');
+    await ensureColumn(connection, 'library_resources', 'file_name', 'VARCHAR(255) NULL');
+    await ensureColumn(connection, 'library_resources', 'file_size', 'BIGINT UNSIGNED NULL');
+    await ensureColumn(connection, 'library_resources', 'mime_type', 'VARCHAR(120) NULL');
+
+    await ensureColumn(connection, 'users', 'qualification', 'VARCHAR(160) NULL');
+    await ensureColumn(connection, 'users', 'experience_years', 'INT UNSIGNED NULL');
+    await ensureColumn(connection, 'users', 'bio', 'TEXT NULL');
+
+    // Seed sample upcoming courses for existing demo tenant if none present yet
+    const [yuvaRows] = await connection.query("SELECT id FROM tenants WHERE slug = 'yuva-career-academy' LIMIT 1");
+    if (yuvaRows.length > 0) {
+      const tId = yuvaRows[0].id;
+      const [upcomingCnt] = await connection.query(
+        "SELECT COUNT(*) AS cnt FROM courses WHERE tenant_id = ? AND course_status = 'upcoming'",
+        [tId]
+      );
+      if (Number(upcomingCnt[0]?.cnt || 0) === 0) {
+        await connection.query(
+          `INSERT INTO courses (tenant_id, name, code, category, duration_months, default_fee, description, course_status, start_date, highlights, instructor_names, status)
+           VALUES
+             (?, 'Summer JEE / NEET Foundation Bootcamp', 'BOOT-2026', 'Upcoming Special', 3, 14500.00,
+              'Fast-track conceptual bridge course with daily DPPs, AI mock tests, and doubt counters.',
+              'upcoming', DATE_ADD(CURDATE(), INTERVAL 18 DAY),
+              'Daily Practice Problems, Weekly AI CBT Test, Printed & PDF Notes, 1-on-1 Faculty Doubt Sessions',
+              'Ms. Ria Sharma, Mr. Arun Patel', 'active'),
+             (?, 'Class 12 Physics & Calculus Rankers Track', 'RANK-12U', 'Competitive', 6, 28000.00,
+              'High-yield PYQ mastery and rank accelerator batch for upcoming board & competitive aspirants.',
+              'upcoming', DATE_ADD(CURDATE(), INTERVAL 30 DAY),
+              'Full Syllabus Revision, 20 Full-Length Rankers Tests, Personal Mentorship',
+              'Mr. Arun Patel, Ms. Neha Singh', 'active')`,
+          [tId, tId]
+        );
+      }
+
+      // Enrich seeded faculty details if bio is empty
+      await connection.query(
+        `UPDATE users SET
+           qualification = CASE
+             WHEN email = 'ria.sharma@yuvaacademy.in' AND qualification IS NULL THEN 'M.Sc. Mathematics (Gold Medalist)'
+             WHEN email = 'arun.patel@yuvaacademy.in' AND qualification IS NULL THEN 'M.Tech (NIT Surat), Physics Mentor'
+             WHEN email = 'neha.singh@yuvaacademy.in' AND qualification IS NULL THEN 'M.Sc. Chemistry, 8+ Yrs NEET Coaching'
+             WHEN email = 'vikram.joshi@yuvaacademy.in' AND qualification IS NULL THEN 'M.Sc. Mathematics & JEE Expert'
+             WHEN email = 'pooja.mehta@yuvaacademy.in' AND qualification IS NULL THEN 'M.A., Ph.D Scholar - Academic Mentor'
+             ELSE qualification
+           END,
+           experience_years = CASE
+             WHEN email = 'ria.sharma@yuvaacademy.in' AND experience_years IS NULL THEN 9
+             WHEN email = 'arun.patel@yuvaacademy.in' AND experience_years IS NULL THEN 11
+             WHEN email = 'neha.singh@yuvaacademy.in' AND experience_years IS NULL THEN 8
+             WHEN email = 'vikram.joshi@yuvaacademy.in' AND experience_years IS NULL THEN 7
+             WHEN email = 'pooja.mehta@yuvaacademy.in' AND experience_years IS NULL THEN 10
+             ELSE experience_years
+           END
+         WHERE tenant_id = ?`,
+        [tId]
+      );
+    }
+
     // Encrypt any legacy plaintext API secrets inside tenants.settings_json
     const [tenantRows] = await connection.query(
       'SELECT id, settings_json FROM tenants WHERE settings_json IS NOT NULL'

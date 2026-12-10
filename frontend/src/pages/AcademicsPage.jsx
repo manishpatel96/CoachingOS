@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { BookOpen, Plus, Calendar, ClipboardList, FileText, Library, Building2 } from 'lucide-react';
-import api from '../services/api';
+import { BookOpen, Plus, Calendar, ClipboardList, FileText, Library, Building2, Download, Trash2, Upload } from 'lucide-react';
+import api, { downloadProtectedFile } from '../services/api';
 import { useToast } from '../components/ui/Toast';
 import { useAuth } from '../app/AuthContext';
 import {
@@ -15,13 +15,14 @@ import {
   Input,
   Select,
   Textarea,
+  PageHero,
   PageSkeleton,
   formatINR,
 } from '../components/ui/Primitives';
 
 export default function AcademicsPage() {
   const { toast } = useToast();
-  const { hasPermission } = useAuth();
+  const { user, hasPermission } = useAuth();
   const canManage = hasPermission('academics.manage');
 
   const [tab, setTab] = useState('batches');
@@ -38,6 +39,8 @@ export default function AcademicsPage() {
 
   const [modalType, setModalType] = useState(null);
   const [form, setForm] = useState({});
+  const [libraryFile, setLibraryFile] = useState(null);
+  const [onlyMyTimetable, setOnlyMyTimetable] = useState(false);
 
   const loadAll = async () => {
     try {
@@ -75,23 +78,70 @@ export default function AcademicsPage() {
   const handleSubmit = async (e) => {
     e.preventDefault();
     try {
-      const endpointMap = {
-        batch: '/institute/batches',
-        course: '/institute/courses',
-        branch: '/institute/branches',
-        timetable: '/institute/timetable',
-        lessonPlan: '/institute/lesson-plans',
-        assignment: '/institute/assignments',
-        library: '/institute/library',
-        leave: '/institute/leaves',
-      };
-      await api.post(endpointMap[modalType], form);
+      if (modalType === 'library' && libraryFile) {
+        const fd = new FormData();
+        fd.append('file', libraryFile);
+        fd.append('title', form.title || '');
+        if (form.author) fd.append('author', form.author);
+        if (form.subject_name) fd.append('subject_name', form.subject_name);
+        if (form.course_id) fd.append('course_id', form.course_id);
+        if (form.batch_id) fd.append('batch_id', form.batch_id);
+        fd.append('resource_type', form.resource_type || 'pdf_notes');
+        fd.append('total_copies', String(form.total_copies || 1));
+        await api.post('/institute/library/upload', fd, {
+          headers: { 'Content-Type': 'multipart/form-data' },
+        });
+      } else {
+        const endpointMap = {
+          batch: '/institute/batches',
+          course: '/institute/courses',
+          branch: '/institute/branches',
+          timetable: '/institute/timetable',
+          lessonPlan: '/institute/lesson-plans',
+          assignment: '/institute/assignments',
+          library: '/institute/library',
+          leave: '/institute/leaves',
+        };
+        await api.post(endpointMap[modalType], form);
+      }
       toast('Saved cleanly!');
       setModalType(null);
       setForm({});
+      setLibraryFile(null);
       loadAll();
     } catch (err) {
       toast(err.response?.data?.message || 'Save failed', 'error');
+    }
+  };
+
+  const toggleCourseStatus = async (course) => {
+    const nextStatus = course.course_status === 'upcoming' ? 'ongoing' : 'upcoming';
+    try {
+      await api.patch(`/institute/courses/${course.id}`, { course_status: nextStatus });
+      toast(`Course marked as ${nextStatus}`);
+      loadAll();
+    } catch (err) {
+      toast(err.response?.data?.message || 'Update failed', 'error');
+    }
+  };
+
+  const deleteTimetableSlot = async (id) => {
+    try {
+      await api.delete(`/institute/timetable/${id}`);
+      toast('Timetable slot removed');
+      loadAll();
+    } catch (err) {
+      toast(err.response?.data?.message || 'Delete failed', 'error');
+    }
+  };
+
+  const deleteLibraryItem = async (id) => {
+    try {
+      await api.delete(`/institute/library/${id}`);
+      toast('Study resource removed');
+      loadAll();
+    } catch (err) {
+      toast(err.response?.data?.message || 'Delete failed', 'error');
     }
   };
 
@@ -128,42 +178,44 @@ export default function AcademicsPage() {
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-extrabold text-slate-900 flex items-center gap-2">
-            <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white shadow-sm">
-              <BookOpen className="h-4 w-4" />
-            </span>
-            Classes, Courses &amp; Academics
-          </h1>
-          <p className="text-xs text-slate-500 mt-0.5">
-            Manage branches, batches, timetable, lesson plans, assignments, leaves &amp; library
-          </p>
-        </div>
-        {canManage && (
-          <div className="flex flex-wrap gap-2">
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() => {
-                setForm({ branch_id: branches[0]?.id, course_id: courses[0]?.id, max_capacity: 40 });
-                setModalType('batch');
-              }}
-            >
-              <Plus className="h-3.5 w-3.5" /> New Batch
-            </Button>
-            <Button
-              size="sm"
-              onClick={() => {
-                setForm({ duration_months: 12, default_fee: 35000 });
-                setModalType('course');
-              }}
-            >
-              <Plus className="h-3.5 w-3.5" /> New Course
-            </Button>
-          </div>
-        )}
-      </div>
+      <PageHero
+        badge="Courses, Batches & Study Material"
+        icon={BookOpen}
+        title="Classes, Courses"
+        highlight="& Academics"
+        subtitle="Manage branches, ongoing and upcoming courses, batches, class timetables, lesson plans, assignments, leave approvals & PDF library."
+        pills={[
+          { label: 'Courses', value: courses.length, className: 'text-cyan-200' },
+          { label: 'Batches', value: batches.length, className: 'text-emerald-200' },
+          { label: 'PDF Materials', value: library.length, className: 'text-amber-200' },
+        ]}
+        actions={
+          canManage && (
+            <>
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => {
+                  setForm({ branch_id: branches[0]?.id, course_id: courses[0]?.id, max_capacity: 40 });
+                  setModalType('batch');
+                }}
+              >
+                <Plus className="h-3.5 w-3.5 text-blue-600" /> New Batch
+              </Button>
+              <Button
+                size="sm"
+                className="btn-shine shadow-lg"
+                onClick={() => {
+                  setForm({ duration_months: 12, default_fee: 35000 });
+                  setModalType('course');
+                }}
+              >
+                <Plus className="h-3.5 w-3.5" /> New Course
+              </Button>
+            </>
+          )
+        }
+      />
 
       <Tabs
         active={tab}
@@ -223,15 +275,32 @@ export default function AcademicsPage() {
             <Card key={c.id} interactive className="overflow-hidden animate-fade-up">
               <div className={`h-1.5 w-full bg-gradient-to-r ${accents[(i + 2) % accents.length]}`} />
               <div className="p-5">
-                <div className="flex justify-between items-start">
-                  <Badge tone="indigo">{c.category || 'Course'}</Badge>
+                <div className="flex justify-between items-start gap-2">
+                  <div className="flex flex-wrap gap-1.5">
+                    <Badge tone="indigo">{c.category || 'Course'}</Badge>
+                    <Badge tone={c.course_status === 'upcoming' ? 'amber' : 'emerald'}>
+                      {c.course_status || 'ongoing'}
+                    </Badge>
+                  </div>
                   <span className="text-sm font-extrabold text-blue-700">{formatINR(c.default_fee)}</span>
                 </div>
                 <h3 className="mt-2.5 text-sm font-bold text-slate-900">{c.name}</h3>
                 <p className="text-xs text-slate-500 mt-1">{c.description}</p>
-                <div className="mt-4 pt-3 border-t border-slate-100 flex justify-between text-xs text-slate-500">
-                  <span className="font-medium">{c.duration_months} months</span>
-                  <span className="font-semibold text-slate-700">{c.batch_count} batches • {c.student_count} students</span>
+                {c.start_date && (
+                  <p className="text-[11px] font-semibold text-amber-700 mt-1.5">
+                    Starts: {new Date(c.start_date).toLocaleDateString('en-IN')}
+                  </p>
+                )}
+                <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
+                  <span className="font-medium">{c.duration_months} months • {c.batch_count} batches</span>
+                  {canManage && (
+                    <button
+                      onClick={() => toggleCourseStatus(c)}
+                      className="text-[11px] font-semibold text-blue-600 hover:underline cursor-pointer"
+                    >
+                      Mark {c.course_status === 'upcoming' ? 'Ongoing' : 'Upcoming'}
+                    </button>
+                  )}
                 </div>
               </div>
             </Card>
@@ -271,11 +340,22 @@ export default function AcademicsPage() {
         <Card>
           <CardHeader>
             <CardTitle>Weekly Batch Timetable</CardTitle>
-            {canManage && (
-              <Button size="xs" onClick={() => { setForm({ batch_id: batches[0]?.id, day_of_week: 'Mon', start_time: '16:00', end_time: '17:30' }); setModalType('timetable'); }}>
-                <Plus className="h-3.5 w-3.5" /> Add Slot
-              </Button>
-            )}
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setOnlyMyTimetable(!onlyMyTimetable)}
+                className={`rounded-lg border px-2.5 py-1 text-xs font-semibold cursor-pointer ${
+                  onlyMyTimetable ? 'bg-blue-600 text-white border-blue-600' : 'bg-white text-slate-600 border-slate-200'
+                }`}
+              >
+                {onlyMyTimetable ? 'Showing My Classes' : 'All Assigned Classes'}
+              </button>
+              {canManage && (
+                <Button size="xs" onClick={() => { setForm({ batch_id: batches[0]?.id, day_of_week: 'Mon', start_time: '16:00', end_time: '17:30' }); setModalType('timetable'); }}>
+                  <Plus className="h-3.5 w-3.5" /> Add Slot
+                </Button>
+              )}
+            </div>
           </CardHeader>
           <CardContent>
             <div className="overflow-x-auto">
@@ -287,18 +367,26 @@ export default function AcademicsPage() {
                     <th className="py-2 pr-3">Batch</th>
                     <th className="py-2 pr-3">Subject</th>
                     <th className="py-2 pr-3">Faculty</th>
-                    <th className="py-2">Room</th>
+                    <th className="py-2 pr-3">Room</th>
+                    {canManage && <th className="py-2 text-right">Action</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {timetable.map((t) => (
+                  {(onlyMyTimetable ? timetable.filter((t) => Number(t.teacher_user_id) === Number(user?.id)) : timetable).map((t) => (
                     <tr key={t.id} className="hover:bg-blue-50/40 transition-colors">
                       <td className="py-2.5 pr-3"><Badge tone="blue">{t.day_of_week}</Badge></td>
                       <td className="py-2.5 pr-3 font-mono">{t.start_time.slice(0, 5)} – {t.end_time.slice(0, 5)}</td>
                       <td className="py-2.5 pr-3 font-semibold text-slate-900">{t.batch_name}</td>
                       <td className="py-2.5 pr-3">{t.subject_name}</td>
                       <td className="py-2.5 pr-3">{t.teacher_name || 'Faculty'}</td>
-                      <td className="py-2.5">{t.room_no || '-'}</td>
+                      <td className="py-2.5 pr-3">{t.room_no || '-'}</td>
+                      {canManage && (
+                        <td className="py-2.5 text-right">
+                          <button onClick={() => deleteTimetableSlot(t.id)} className="text-rose-500 hover:text-rose-700 cursor-pointer" title="Remove slot">
+                            <Trash2 className="h-3.5 w-3.5 inline" />
+                          </button>
+                        </td>
+                      )}
                     </tr>
                   ))}
                 </tbody>
@@ -419,23 +507,43 @@ export default function AcademicsPage() {
       {tab === 'library' && (
         <Card>
           <CardHeader>
-            <CardTitle>Study Material &amp; Library</CardTitle>
+            <CardTitle>Study Material, PDF Notes &amp; Library</CardTitle>
             {canManage && (
-              <Button size="xs" onClick={() => { setForm({ resource_type: 'book', total_copies: 10 }); setModalType('library'); }}>
-                <Plus className="h-3.5 w-3.5" /> Add Resource
+              <Button size="xs" onClick={() => { setLibraryFile(null); setForm({ resource_type: 'pdf_notes', total_copies: 1, batch_id: batches[0]?.id || '', course_id: courses[0]?.id || '' }); setModalType('library'); }}>
+                <Upload className="h-3.5 w-3.5" /> Upload PDF / Resource
               </Button>
             )}
           </CardHeader>
           <CardContent className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
             {library.map((item) => (
-              <div key={item.id} className="rounded-2xl border border-slate-200 p-4 text-xs space-y-1.5 card-interactive">
-                <div className="flex justify-between">
-                  <Badge tone="indigo">{item.resource_type.replace('_', ' ')}</Badge>
-                  <span className="font-mono text-slate-400">{item.isbn_or_code}</span>
+              <div key={item.id} className="rounded-2xl border border-slate-200 p-4 text-xs space-y-2 card-interactive flex flex-col justify-between">
+                <div className="space-y-1.5">
+                  <div className="flex justify-between items-center gap-2">
+                    <Badge tone="indigo">{item.resource_type.replace('_', ' ')}</Badge>
+                    {item.subject_name ? <Badge tone="blue">{item.subject_name}</Badge> : <span className="font-mono text-slate-400">{item.isbn_or_code}</span>}
+                  </div>
+                  <div className="font-bold text-slate-900 text-sm">{item.title}</div>
+                  <div className="text-slate-500">By {item.uploaded_by_name || item.author || 'Faculty'} • {item.batch_name || item.course_name || 'All Batches'}</div>
+                  {item.file_name && (
+                    <div className="text-[11px] text-blue-700 font-medium truncate">
+                      {item.file_name} {item.file_size ? `(${(item.file_size / 1024).toFixed(0)} KB)` : ''}
+                    </div>
+                  )}
                 </div>
-                <div className="font-bold text-slate-900 text-sm">{item.title}</div>
-                <div className="text-slate-500">By {item.author || 'Faculty'} • {item.course_name || 'All Courses'}</div>
-                <div className="text-emerald-700 font-semibold">Available: {item.available_copies} / {item.total_copies}</div>
+                <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-2">
+                  {item.has_file ? (
+                    <Button size="xs" variant="secondary" onClick={() => downloadProtectedFile(item.download_url, item.file_name || `${item.title}.pdf`)}>
+                      <Download className="h-3.5 w-3.5" /> Download PDF
+                    </Button>
+                  ) : (
+                    <span className="text-emerald-700 font-semibold">Available: {item.available_copies}/{item.total_copies}</span>
+                  )}
+                  {canManage && (
+                    <Button size="xs" variant="outline" onClick={() => deleteLibraryItem(item.id)}>
+                      <Trash2 className="h-3.5 w-3.5 text-rose-500" />
+                    </Button>
+                  )}
+                </div>
               </div>
             ))}
           </CardContent>
@@ -462,11 +570,21 @@ export default function AcademicsPage() {
             </div>
           )}
           {modalType === 'course' && (
-            <div className="grid sm:grid-cols-2 gap-3">
-              <Input label="Course Name *" value={form.name || ''} onChange={(e) => setForm({ ...form, name: e.target.value })} required />
-              <Input label="Course Code *" value={form.code || ''} onChange={(e) => setForm({ ...form, code: e.target.value })} required />
-              <Input label="Category" placeholder="JEE / NEET / Foundation" value={form.category || ''} onChange={(e) => setForm({ ...form, category: e.target.value })} />
-              <Input label="Default Fee (INR) *" type="number" value={form.default_fee || ''} onChange={(e) => setForm({ ...form, default_fee: e.target.value })} required />
+            <div className="space-y-3">
+              <div className="grid sm:grid-cols-2 gap-3">
+                <Input label="Course Name *" value={form.name || ''} onChange={(e) => setForm({ ...form, name: e.target.value })} required />
+                <Input label="Course Code *" value={form.code || ''} onChange={(e) => setForm({ ...form, code: e.target.value })} required />
+                <Input label="Category" placeholder="JEE / NEET / Foundation" value={form.category || ''} onChange={(e) => setForm({ ...form, category: e.target.value })} />
+                <Input label="Default Fee (INR) *" type="number" value={form.default_fee || ''} onChange={(e) => setForm({ ...form, default_fee: e.target.value })} required />
+                <Select label="Course Status" value={form.course_status || 'ongoing'} onChange={(e) => setForm({ ...form, course_status: e.target.value })}>
+                  <option value="ongoing">Ongoing Course</option>
+                  <option value="upcoming">Upcoming Launch</option>
+                  <option value="completed">Completed</option>
+                </Select>
+                <Input label="Start Date (for Upcoming)" type="date" value={form.start_date || ''} onChange={(e) => setForm({ ...form, start_date: e.target.value })} />
+              </div>
+              <Input label="Lead Instructors" placeholder="Ms. Ria Sharma, Mr. Arun Patel" value={form.instructor_names || ''} onChange={(e) => setForm({ ...form, instructor_names: e.target.value })} />
+              <Textarea label="Course Highlights (comma-separated)" placeholder="Daily DPPs, Weekly AI CBT Test, PDF Notes" value={form.highlights || ''} onChange={(e) => setForm({ ...form, highlights: e.target.value })} />
             </div>
           )}
           {modalType === 'branch' && (
@@ -519,16 +637,35 @@ export default function AcademicsPage() {
             </div>
           )}
           {modalType === 'library' && (
-            <div className="grid sm:grid-cols-2 gap-3">
-              <Input label="Title *" value={form.title || ''} onChange={(e) => setForm({ ...form, title: e.target.value })} required />
-              <Input label="Author / Faculty" value={form.author || ''} onChange={(e) => setForm({ ...form, author: e.target.value })} />
-              <Select label="Type" value={form.resource_type || 'book'} onChange={(e) => setForm({ ...form, resource_type: e.target.value })}>
-                <option value="book">Book</option>
-                <option value="pdf_notes">PDF Notes</option>
-                <option value="video">Video Lecture</option>
-                <option value="test_paper">Test Paper</option>
-              </Select>
-              <Input label="Copies" type="number" value={form.total_copies || 1} onChange={(e) => setForm({ ...form, total_copies: e.target.value })} />
+            <div className="space-y-3">
+              <div className="grid sm:grid-cols-2 gap-3">
+                <Input label="Title *" value={form.title || ''} onChange={(e) => setForm({ ...form, title: e.target.value })} required />
+                <Input label="Subject Name" placeholder="Physics / Mathematics" value={form.subject_name || ''} onChange={(e) => setForm({ ...form, subject_name: e.target.value })} />
+                <Select label="Type" value={form.resource_type || 'pdf_notes'} onChange={(e) => setForm({ ...form, resource_type: e.target.value })}>
+                  <option value="pdf_notes">PDF Notes</option>
+                  <option value="test_paper">Test Paper</option>
+                  <option value="book">Book</option>
+                  <option value="video">Video Lecture</option>
+                </Select>
+                <Select label="Target Batch" value={form.batch_id || ''} onChange={(e) => setForm({ ...form, batch_id: e.target.value })}>
+                  <option value="">All Batches</option>
+                  {batches.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
+                </Select>
+                <Select label="Course (Optional)" value={form.course_id || ''} onChange={(e) => setForm({ ...form, course_id: e.target.value })}>
+                  <option value="">All Courses</option>
+                  {courses.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                </Select>
+                <Input label="Author / Faculty" value={form.author || ''} onChange={(e) => setForm({ ...form, author: e.target.value })} />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Upload PDF / Document (up to 15 MB)</label>
+                <input
+                  type="file"
+                  accept=".pdf,.doc,.docx,.ppt,.pptx,.png,.jpg,.jpeg,.webp"
+                  onChange={(e) => setLibraryFile(e.target.files?.[0] || null)}
+                  className="block w-full text-xs text-slate-600 file:mr-3 file:rounded-xl file:border-0 file:bg-blue-50 file:px-3.5 file:py-2 file:text-xs file:font-semibold file:text-blue-700 hover:file:bg-blue-100 border border-slate-200 rounded-xl p-1.5"
+                />
+              </div>
             </div>
           )}
           {modalType === 'leave' && (

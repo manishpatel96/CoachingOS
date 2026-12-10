@@ -49,6 +49,14 @@ function errorHandler(err, req, res, _next) {
     });
   }
 
+  if (err.name === 'MulterError') {
+    return res.status(400).json({
+      success: false,
+      code: err.code || 'UPLOAD_ERROR',
+      message: err.code === 'LIMIT_FILE_SIZE' ? 'Uploaded file exceeds the maximum allowed size limit.' : err.message,
+    });
+  }
+
   const isOperational = err instanceof AppError;
   const statusCode = isOperational ? err.statusCode : (err.statusCode >= 400 && err.statusCode < 500 ? err.statusCode : 500);
   const isProd = env.isProduction;

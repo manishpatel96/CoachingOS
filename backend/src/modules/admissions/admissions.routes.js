@@ -524,10 +524,94 @@ publicAdmissionsRouter.get(
       [tenant.id]
     );
     const courses = await db.query(
-      "SELECT id, name, category, default_fee, duration_months FROM courses WHERE tenant_id = ? AND status = 'active'",
+      `SELECT id, name, category, default_fee, duration_months, description, course_status, start_date, highlights, instructor_names
+       FROM courses
+       WHERE tenant_id = ? AND status = 'active'
+       ORDER BY FIELD(course_status, 'ongoing', 'upcoming', 'completed'), id ASC`,
       [tenant.id]
     );
     res.json({ success: true, data: { institute: tenant, tests, courses } });
+  })
+);
+
+publicAdmissionsRouter.get(
+  '/:tenantSlug/website',
+  asyncHandler(async (req, res) => {
+    const tenant = await db.queryOne(
+      'SELECT id, name, slug, city, state, phone, email, address, logo_url, primary_color, secondary_color, tagline, instagram_handle FROM tenants WHERE slug = ? AND status != ?',
+      [req.params.tenantSlug, 'suspended']
+    );
+    if (!tenant) throw new AppError('Coaching institute website not found', 404, 'NOT_FOUND');
+
+    const branches = await db.query(
+      "SELECT id, name, code, address, city, phone, is_main FROM branches WHERE tenant_id = ? AND status = 'active' ORDER BY is_main DESC, name ASC",
+      [tenant.id]
+    );
+    const courses = await db.query(
+      `SELECT id, name, code, category, default_fee, duration_months, description, course_status, start_date, highlights, instructor_names
+       FROM courses
+       WHERE tenant_id = ? AND status = 'active'
+       ORDER BY FIELD(course_status, 'ongoing', 'upcoming', 'completed'), id ASC`,
+      [tenant.id]
+    );
+    const batches = await db.query(
+      `SELECT b.id, b.course_id, b.branch_id, b.name, b.code, b.subject_focus, b.timing_label, b.status,
+              u.name AS teacher_name, br.name AS branch_name
+       FROM batches b
+       LEFT JOIN users u ON u.id = b.teacher_user_id
+       LEFT JOIN branches br ON br.id = b.branch_id
+       WHERE b.tenant_id = ? AND b.status IN ('active', 'upcoming')
+       ORDER BY FIELD(b.status, 'active', 'upcoming'), b.id ASC`,
+      [tenant.id]
+    );
+
+    const faculty = await db.query(
+      `SELECT u.id, u.name, u.designation, u.avatar_url, u.qualification, u.experience_years, u.bio,
+              GROUP_CONCAT(DISTINCT b.subject_focus ORDER BY b.id SEPARATOR ', ') AS subjects
+       FROM users u
+       JOIN user_roles ur ON ur.user_id = u.id
+       JOIN roles r ON r.id = ur.role_id AND r.slug = 'teacher'
+       LEFT JOIN batches b ON b.teacher_user_id = u.id AND b.tenant_id = u.tenant_id
+       WHERE u.tenant_id = ? AND u.status = 'active'
+       GROUP BY u.id
+       ORDER BY u.id ASC`,
+      [tenant.id]
+    );
+
+    const tests = await db.query(
+      `SELECT id, title, subject, duration_minutes, total_marks, status,
+              (SELECT COUNT(*) FROM online_test_questions otq WHERE otq.test_id = online_tests.id) AS question_count
+       FROM online_tests
+       WHERE tenant_id = ? AND status IN ('live', 'scheduled')
+       ORDER BY FIELD(status, 'live', 'scheduled'), created_at DESC LIMIT 6`,
+      [tenant.id]
+    );
+
+    const stuCnt = await db.queryOne(
+      "SELECT COUNT(*) AS cnt FROM students WHERE tenant_id = ? AND status = 'active'",
+      [tenant.id]
+    );
+
+    res.json({
+      success: true,
+      data: {
+        institute: tenant,
+        branches,
+        ongoingCourses: courses.filter((c) => c.course_status !== 'upcoming' && c.course_status !== 'completed'),
+        upcomingCourses: courses.filter((c) => c.course_status === 'upcoming'),
+        courses,
+        batches,
+        faculty,
+        tests,
+        stats: {
+          activeStudents: Number(stuCnt?.cnt || 0),
+          coursesCount: courses.length,
+          upcomingCount: courses.filter((c) => c.course_status === 'upcoming').length,
+          facultyCount: faculty.length,
+          branchesCount: branches.length,
+        },
+      },
+    });
   })
 );
 
@@ -545,7 +629,7 @@ publicAdmissionsRouter.get(
       [tenant.id]
     );
     const courses = await db.query(
-      "SELECT id, name, category, default_fee, duration_months FROM courses WHERE tenant_id = ? AND status = 'active'",
+      "SELECT id, name, category, default_fee, duration_months, course_status, start_date FROM courses WHERE tenant_id = ? AND status = 'active' ORDER BY FIELD(course_status, 'ongoing', 'upcoming', 'completed'), id ASC",
       [tenant.id]
     );
     const batches = await db.query(

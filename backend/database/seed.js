@@ -240,6 +240,21 @@ async function seedDemoData() {
      VALUES (?, 'Class 12 Target JEE / Board', 'JEE-12', 'Competitive', 12, 60000.00, 'Final Year Rank Booster & Board Mastery')`,
     [t1Id]
   );
+  await db.query(
+    `INSERT INTO courses (tenant_id, name, code, category, duration_months, default_fee, description, course_status, start_date, highlights, instructor_names, status)
+     VALUES
+       (?, 'Summer JEE / NEET Foundation Bootcamp', 'BOOT-2026', 'Upcoming Special', 3, 14500.00,
+        'Fast-track conceptual bridge course with daily DPPs, AI mock tests, and doubt counters.',
+        'upcoming', DATE_ADD(CURDATE(), INTERVAL 18 DAY),
+        'Daily Practice Problems, Weekly AI CBT Test, Printed & PDF Notes, 1-on-1 Faculty Doubt Sessions',
+        'Ms. Ria Sharma, Mr. Arun Patel', 'active'),
+       (?, 'Class 12 Physics & Calculus Rankers Track', 'RANK-12U', 'Competitive', 6, 28000.00,
+        'High-yield PYQ mastery and rank accelerator for board and competitive aspirants.',
+        'upcoming', DATE_ADD(CURDATE(), INTERVAL 30 DAY),
+        'Full Syllabus Revision, 20 Full-Length Rankers Tests, Personal Mentorship',
+        'Mr. Arun Patel, Ms. Neha Singh', 'active')`,
+    [t1Id, t1Id]
+  );
 
   // Tenant 2 course + branch batch
   const t2CourseRes = await db.query(

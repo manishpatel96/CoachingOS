@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   LayoutDashboard,
@@ -25,62 +25,144 @@ import {
   Palette,
   Sparkles,
   Brain,
+  Globe,
+  MessagesSquare,
+  ChevronDown,
+  KeyRound,
+  UserCheck,
 } from 'lucide-react';
 import { useAuth } from '../app/AuthContext';
 import api from '../services/api';
-import { cn, Badge } from '../components/ui/Primitives';
+import { connectChatSocket, disconnectChatSocket } from '../services/socket';
+import { useToast } from '../components/ui/Toast';
+import { cn, Badge, Modal, Input, Button } from '../components/ui/Primitives';
 
 const THEME_PRESETS = {
   indigo: {
-    label: 'Royal Indigo',
-    dot: 'bg-indigo-600',
+    label: 'Royal Sapphire',
+    dot: 'bg-gradient-to-br from-blue-500 to-indigo-600',
     brandBg: 'from-blue-600 via-indigo-600 to-violet-600',
-    activeNav: 'bg-gradient-to-r from-blue-600 to-indigo-600 text-white shadow-md shadow-blue-500/25',
-    pillText: 'text-indigo-600',
+    activeNav: 'bg-gradient-to-r from-blue-600 to-indigo-600 text-white shadow-lg shadow-blue-600/30',
+    pillText: 'text-indigo-400',
+    pillTextLight: 'text-indigo-600',
   },
   emerald: {
     label: 'Ocean Emerald',
-    dot: 'bg-emerald-600',
+    dot: 'bg-gradient-to-br from-emerald-500 to-cyan-600',
     brandBg: 'from-emerald-600 via-teal-600 to-cyan-600',
-    activeNav: 'bg-gradient-to-r from-emerald-600 to-teal-600 text-white shadow-md shadow-emerald-500/25',
-    pillText: 'text-emerald-600',
+    activeNav: 'bg-gradient-to-r from-emerald-500 to-teal-600 text-white shadow-lg shadow-emerald-600/30',
+    pillText: 'text-emerald-400',
+    pillTextLight: 'text-emerald-600',
   },
   violet: {
-    label: 'Cosmic Violet',
-    dot: 'bg-purple-600',
+    label: 'Cosmic Berry',
+    dot: 'bg-gradient-to-br from-purple-500 to-pink-600',
     brandBg: 'from-purple-600 via-fuchsia-600 to-pink-600',
-    activeNav: 'bg-gradient-to-r from-purple-600 to-fuchsia-600 text-white shadow-md shadow-purple-500/25',
-    pillText: 'text-purple-600',
+    activeNav: 'bg-gradient-to-r from-purple-600 to-pink-600 text-white shadow-lg shadow-purple-600/30',
+    pillText: 'text-fuchsia-400',
+    pillTextLight: 'text-purple-600',
+  },
+  amber: {
+    label: 'Sunset Saffron',
+    dot: 'bg-gradient-to-br from-orange-500 to-rose-600',
+    brandBg: 'from-orange-500 via-amber-500 to-rose-600',
+    activeNav: 'bg-gradient-to-r from-orange-500 to-rose-600 text-white shadow-lg shadow-orange-500/30',
+    pillText: 'text-amber-400',
+    pillTextLight: 'text-orange-600',
   },
   slate: {
-    label: 'Midnight Slate',
-    dot: 'bg-slate-800',
-    brandBg: 'from-slate-800 via-slate-900 to-zinc-900',
-    activeNav: 'bg-gradient-to-r from-slate-800 to-slate-900 text-white shadow-md shadow-slate-700/25',
-    pillText: 'text-slate-700',
+    label: 'Obsidian Slate',
+    dot: 'bg-gradient-to-br from-slate-700 to-slate-900',
+    brandBg: 'from-slate-700 via-slate-800 to-zinc-900',
+    activeNav: 'bg-gradient-to-r from-slate-700 to-slate-800 text-white shadow-lg shadow-slate-900/30 border border-white/10',
+    pillText: 'text-slate-300',
+    pillTextLight: 'text-slate-700',
   },
 };
 
 export default function AppLayout({ children }) {
   const { user, logout, hasRole, hasPermission } = useAuth();
+  const { toast } = useToast();
   const location = useLocation();
   const navigate = useNavigate();
 
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const [themeKey, setThemeKey] = useState(() => localStorage.getItem('coachingos_theme') || 'indigo');
+  const [sidebarMode, setSidebarMode] = useState(() => localStorage.getItem('coachingos_sidebar') || 'dark');
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+  const [passModalOpen, setPassModalOpen] = useState(false);
+  const [passForm, setPassForm] = useState({ currentPassword: '', newPassword: '', confirmPassword: '' });
+  const [passSaving, setPassSaving] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState(null);
   const [notifications, setNotifications] = useState({ items: [], unreadCount: 0 });
   const [notifOpen, setNotifOpen] = useState(false);
+  const topControlsRef = useRef(null);
 
   const theme = THEME_PRESETS[themeKey] || THEME_PRESETS.indigo;
+  const isDarkSidebar = sidebarMode === 'dark';
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = themeKey;
+  }, [themeKey]);
+
+  useEffect(() => {
+    const onDocMouseDown = (e) => {
+      if (topControlsRef.current && !topControlsRef.current.contains(e.target)) {
+        setThemeMenuOpen(false);
+        setNotifOpen(false);
+        setProfileMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocMouseDown);
+    return () => document.removeEventListener('mousedown', onDocMouseDown);
+  }, []);
+
+  const getHomeRoute = () => {
+    if (hasRole('super_admin')) return '/platform';
+    if (hasRole('parent')) return '/parent-portal';
+    if (hasRole('student')) return '/student-portal';
+    if (hasRole('teacher') && !hasRole('institute_owner', 'branch_admin')) return '/faculty-dashboard';
+    return '/dashboard';
+  };
+
+  const handleChangePassword = async (e) => {
+    e.preventDefault();
+    if (passForm.newPassword.length < 8) {
+      toast('New password must be at least 8 characters', 'error');
+      return;
+    }
+    if (passForm.newPassword !== passForm.confirmPassword) {
+      toast('New password and confirmation do not match', 'error');
+      return;
+    }
+    setPassSaving(true);
+    try {
+      await api.post('/auth/change-password', {
+        currentPassword: passForm.currentPassword,
+        newPassword: passForm.newPassword,
+      });
+      toast('Password updated successfully!');
+      setPassModalOpen(false);
+      setPassForm({ currentPassword: '', newPassword: '', confirmPassword: '' });
+    } catch (err) {
+      toast(err.response?.data?.message || 'Failed to update password', 'error');
+    } finally {
+      setPassSaving(false);
+    }
+  };
 
   const selectTheme = (k) => {
     setThemeKey(k);
     localStorage.setItem('coachingos_theme', k);
-    setThemeMenuOpen(false);
+    document.documentElement.dataset.theme = k;
+  };
+
+  const toggleSidebarMode = (mode) => {
+    setSidebarMode(mode);
+    localStorage.setItem('coachingos_sidebar', mode);
   };
 
   useEffect(() => {
@@ -89,6 +171,25 @@ export default function AppLayout({ children }) {
       .then((res) => setNotifications(res.data.data || { items: [], unreadCount: 0 }))
       .catch(() => {});
   }, [location.pathname]);
+
+  useEffect(() => {
+    if (!user?.tenantId) return;
+    const sock = connectChatSocket();
+    const onNotif = (payload) => {
+      if (!payload?.title) return;
+      setNotifications((prev) => ({
+        items: [{ id: `rt-${Date.now()}`, title: payload.title, body: payload.body, is_read: 0 }, ...(prev.items || [])].slice(0, 20),
+        unreadCount: (prev.unreadCount || 0) + 1,
+      }));
+      if (location.pathname !== '/chat') {
+        toast(`${payload.title}: ${payload.body || ''}`);
+      }
+    };
+    sock.on('notification:new', onNotif);
+    return () => {
+      sock.off('notification:new', onNotif);
+    };
+  }, [user?.tenantId, location.pathname]);
 
   useEffect(() => {
     if (!searchQuery.trim() || hasRole('super_admin', 'student', 'parent')) {
@@ -114,14 +215,28 @@ export default function AppLayout({ children }) {
 
   const navItems = [];
   if (hasRole('super_admin')) {
-    navItems.push({ to: '/platform', label: 'Platform Overview', icon: ShieldCheck });
+    navItems.push(
+      { to: '/platform', label: 'Platform Overview', icon: ShieldCheck },
+      { to: '/platform?tab=institutes', label: 'Coaching Institutes', icon: Users },
+      { to: '/platform?tab=billing', label: 'SaaS Billing & Invoices', icon: IndianRupee },
+      { to: '/platform?tab=tickets', label: 'Support & SLA', icon: HeartHandshake },
+      { to: '/platform?tab=plans', label: 'SaaS Packages', icon: Sparkles }
+    );
   } else {
     if (hasRole('parent')) {
       navItems.push({ to: '/parent-portal', label: 'Parent Dashboard', icon: HeartHandshake });
     } else if (hasRole('student')) {
       navItems.push({ to: '/student-portal', label: 'Student Dashboard', icon: GraduationCap });
+      navItems.push({ to: '/chat', label: 'Live Chat & PDFs', icon: MessagesSquare });
+    } else if (hasRole('teacher') && !hasRole('institute_owner', 'branch_admin')) {
+      navItems.push({ to: '/faculty-dashboard', label: 'Faculty Dashboard', icon: LayoutDashboard });
+      navItems.push({ to: '/chat', label: 'Live Chat & PDFs', icon: MessagesSquare });
     } else {
       navItems.push({ to: '/dashboard', label: 'Dashboard', icon: LayoutDashboard });
+      if (hasRole('institute_owner', 'branch_admin')) {
+        navItems.push({ to: '/faculty-dashboard', label: 'Faculty Workspace', icon: GraduationCap });
+        navItems.push({ to: '/chat', label: 'Live Chat & PDFs', icon: MessagesSquare });
+      }
     }
 
     if (hasPermission('academics.view') && !hasRole('student', 'parent')) {
@@ -178,13 +293,22 @@ export default function AppLayout({ children }) {
       {/* Left Sidebar */}
       <aside
         className={cn(
-          'fixed inset-y-0 left-0 z-50 bg-white/95 backdrop-blur-md border-r border-slate-200/80 flex flex-col transition-all duration-300 lg:translate-x-0 lg:static shadow-sm',
+          'fixed inset-y-0 left-0 z-50 border-r flex flex-col transition-all duration-300 lg:translate-x-0 lg:sticky lg:top-0 lg:h-screen lg:shrink-0 shadow-xl',
+          isDarkSidebar
+            ? 'bg-gradient-to-b from-slate-950 via-slate-900 to-indigo-950/95 border-slate-800/80 text-slate-100'
+            : 'bg-white/95 backdrop-blur-md border-slate-200/80 text-slate-900 shadow-sm',
           collapsed ? 'w-[78px]' : 'w-64',
           sidebarOpen ? 'translate-x-0' : '-translate-x-full'
         )}
       >
         {/* Brand Block */}
-        <div className={cn('px-4 pt-5 pb-4 border-b border-slate-100', collapsed && 'px-3')}>
+        <div
+          className={cn(
+            'px-4 pt-5 pb-4 border-b',
+            isDarkSidebar ? 'border-white/10' : 'border-slate-100',
+            collapsed && 'px-3'
+          )}
+        >
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2.5 min-w-0">
               {user?.tenant?.logoUrl ? (
@@ -210,20 +334,27 @@ export default function AppLayout({ children }) {
               )}
               {!collapsed && (
                 <div className="min-w-0 animate-fade-up">
-                  <div className="text-sm font-extrabold text-slate-900 truncate">{instituteName}</div>
-                  <div className={cn('text-[10px] font-bold tracking-wider uppercase', theme.pillText)}>
+                  <div className={cn('text-sm font-extrabold truncate', isDarkSidebar ? 'text-white' : 'text-slate-900')}>
+                    {instituteName}
+                  </div>
+                  <div className={cn('text-[10px] font-bold tracking-wider uppercase', isDarkSidebar ? theme.pillText : theme.pillTextLight)}>
                     CoachingOS ERP
                   </div>
                 </div>
               )}
             </div>
-            <button onClick={() => setSidebarOpen(false)} className="lg:hidden text-slate-500">
+            <button onClick={() => setSidebarOpen(false)} className={cn('lg:hidden', isDarkSidebar ? 'text-slate-300' : 'text-slate-500')}>
               <X className="h-5 w-5" />
             </button>
             <button
               onClick={() => setCollapsed(!collapsed)}
               title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-              className="hidden lg:flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700 transition-colors cursor-pointer"
+              className={cn(
+                'hidden lg:flex h-7 w-7 items-center justify-center rounded-lg transition-colors cursor-pointer',
+                isDarkSidebar
+                  ? 'text-slate-400 hover:bg-white/10 hover:text-white'
+                  : 'text-slate-400 hover:bg-slate-100 hover:text-slate-700'
+              )}
             >
               {collapsed ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}
             </button>
@@ -231,9 +362,12 @@ export default function AppLayout({ children }) {
         </div>
 
         {/* Navigation Links */}
-        <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-1">
+        <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-1.5">
           {navItems.map((item) => {
-            const active = location.pathname === item.to;
+            const currentFull = `${location.pathname}${location.search}`;
+            const active = item.to.includes('?')
+              ? currentFull === item.to
+              : location.pathname === item.to && !location.search;
             const Icon = item.icon;
             return (
               <Link
@@ -246,13 +380,19 @@ export default function AppLayout({ children }) {
                   collapsed && 'justify-center px-2',
                   active
                     ? theme.activeNav
+                    : isDarkSidebar
+                    ? 'text-slate-300 hover:bg-white/10 hover:text-white hover:translate-x-0.5'
                     : 'text-slate-600 hover:bg-slate-100/90 hover:text-slate-900 hover:translate-x-0.5'
                 )}
               >
                 <Icon
                   className={cn(
                     'h-4 w-4 shrink-0 transition-transform duration-150 group-hover:scale-110',
-                    active ? 'text-white' : 'text-slate-400 group-hover:text-slate-700'
+                    active
+                      ? 'text-white'
+                      : isDarkSidebar
+                      ? 'text-slate-400 group-hover:text-white'
+                      : 'text-slate-400 group-hover:text-slate-700'
                   )}
                 />
                 {!collapsed && <span className="truncate">{item.label}</span>}
@@ -262,6 +402,16 @@ export default function AppLayout({ children }) {
 
           {user?.tenant?.slug && !collapsed && (
             <div className="pt-4 mt-4 border-t border-slate-100 space-y-2">
+              <Link
+                to={`/site/${user.tenant.slug}`}
+                target="_blank"
+                className="flex items-center justify-between rounded-xl px-3.5 py-2 text-xs font-semibold text-emerald-700 bg-gradient-to-r from-emerald-50 to-teal-50 border border-emerald-200 hover:border-emerald-300 transition-all hover:shadow-xs"
+              >
+                <span className="flex items-center gap-1.5">
+                  <Globe className="h-3.5 w-3.5" /> Public Institute Website
+                </span>
+                <ExternalLink className="h-3.5 w-3.5" />
+              </Link>
               <Link
                 to={`/app/${user.tenant.slug}`}
                 target="_blank"
@@ -287,10 +437,13 @@ export default function AppLayout({ children }) {
         </nav>
 
         {/* Bottom Profile Card */}
-        <div className="p-3 border-t border-slate-100">
+        <div className={cn('p-3 border-t', isDarkSidebar ? 'border-white/10' : 'border-slate-100')}>
           <div
             className={cn(
-              'flex items-center gap-2.5 rounded-xl border border-slate-200/80 bg-slate-50/80 p-2.5 transition-all hover:bg-white hover:shadow-xs',
+              'flex items-center gap-2.5 rounded-xl border p-2.5 transition-all',
+              isDarkSidebar
+                ? 'border-white/10 bg-white/5 hover:bg-white/10'
+                : 'border-slate-200/80 bg-slate-50/80 hover:bg-white hover:shadow-xs',
               collapsed && 'justify-center p-2'
             )}
           >
@@ -304,19 +457,27 @@ export default function AppLayout({ children }) {
             </div>
             {!collapsed && (
               <div className="min-w-0 flex-1">
-                <div className="text-xs font-bold text-slate-900 truncate">{user?.name}</div>
-                <div className="text-[11px] text-slate-500 truncate">
+                <div className={cn('text-xs font-bold truncate', isDarkSidebar ? 'text-white' : 'text-slate-900')}>
+                  {user?.name}
+                </div>
+                <div className={cn('text-[11px] truncate', isDarkSidebar ? 'text-slate-400' : 'text-slate-500')}>
                   {user?.designation || user?.roles?.[0]?.replace('_', ' ')}
                 </div>
               </div>
             )}
             <button
               onClick={async () => {
+                disconnectChatSocket();
+                navigate('/login', { replace: true, state: null });
                 await logout();
-                navigate('/login');
               }}
               title="Sign Out"
-              className="rounded-lg p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600 transition-colors cursor-pointer"
+              className={cn(
+                'rounded-lg p-1.5 transition-colors cursor-pointer',
+                isDarkSidebar
+                  ? 'text-slate-400 hover:bg-rose-500/20 hover:text-rose-300'
+                  : 'text-slate-400 hover:bg-red-50 hover:text-red-600'
+              )}
             >
               <LogOut className="h-4 w-4" />
             </button>
@@ -388,7 +549,7 @@ export default function AppLayout({ children }) {
             )}
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div ref={topControlsRef} className="flex items-center gap-2.5">
             <Badge tone="emerald" pulse className="hidden md:inline-flex">
               Live Sync
             </Badge>
@@ -396,30 +557,71 @@ export default function AppLayout({ children }) {
             {/* Theme Accent Switcher */}
             <div className="relative">
               <button
-                onClick={() => setThemeMenuOpen(!themeMenuOpen)}
-                title="Switch Theme Palette"
-                className="rounded-xl border border-slate-200 bg-white p-2 text-slate-600 hover:bg-slate-50 hover:text-blue-600 transition-colors cursor-pointer"
+                onClick={() => {
+                  setThemeMenuOpen((o) => !o);
+                  setNotifOpen(false);
+                  setProfileMenuOpen(false);
+                }}
+                title="Customize Theme & Color Palette"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 hover:text-blue-600 transition-colors cursor-pointer shadow-2xs"
               >
-                <Palette className="h-4 w-4" />
+                <span className={cn('h-3 w-3 rounded-full', theme.dot)} />
+                <Palette className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Theme</span>
               </button>
               {themeMenuOpen && (
-                <div className="absolute right-0 mt-2 w-48 rounded-2xl border border-slate-200 bg-white shadow-xl p-2 z-50 animate-scale-in">
-                  <div className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                    Theme Accent
+                <div className="absolute right-0 mt-2 w-60 rounded-2xl border border-slate-200 bg-white shadow-2xl p-3 z-50 animate-scale-in space-y-2.5">
+                  <div>
+                    <div className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      Color Theme Palette
+                    </div>
+                    <div className="space-y-1">
+                      {Object.entries(THEME_PRESETS).map(([k, val]) => (
+                        <button
+                          key={k}
+                          onClick={() => selectTheme(k)}
+                          className={cn(
+                            'w-full flex items-center justify-between gap-2.5 rounded-xl px-2.5 py-2 text-xs font-medium transition-colors cursor-pointer',
+                            themeKey === k ? 'bg-slate-100 text-slate-900 font-bold' : 'text-slate-600 hover:bg-slate-50'
+                          )}
+                        >
+                          <span className="flex items-center gap-2.5">
+                            <span className={cn('h-3.5 w-3.5 rounded-full shadow-xs', val.dot)} />
+                            {val.label}
+                          </span>
+                          {themeKey === k && <span className="h-1.5 w-1.5 rounded-full bg-blue-600" />}
+                        </button>
+                      ))}
+                    </div>
                   </div>
-                  {Object.entries(THEME_PRESETS).map(([k, val]) => (
-                    <button
-                      key={k}
-                      onClick={() => selectTheme(k)}
-                      className={cn(
-                        'w-full flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-xs font-medium transition-colors cursor-pointer',
-                        themeKey === k ? 'bg-slate-100 text-slate-900 font-semibold' : 'text-slate-600 hover:bg-slate-50'
-                      )}
-                    >
-                      <span className={cn('h-3 w-3 rounded-full', val.dot)} />
-                      {val.label}
-                    </button>
-                  ))}
+
+                  <div className="pt-2 border-t border-slate-100">
+                    <div className="px-2 pb-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      Sidebar Contrast
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5 bg-slate-100 p-1 rounded-xl text-[11px] font-semibold">
+                      <button
+                        type="button"
+                        onClick={() => toggleSidebarMode('dark')}
+                        className={cn(
+                          'py-1.5 rounded-lg transition-all cursor-pointer',
+                          isDarkSidebar ? 'bg-slate-900 text-white shadow-xs' : 'text-slate-600'
+                        )}
+                      >
+                        Midnight Dark
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => toggleSidebarMode('light')}
+                        className={cn(
+                          'py-1.5 rounded-lg transition-all cursor-pointer',
+                          !isDarkSidebar ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                        )}
+                      >
+                        Crisp Light
+                      </button>
+                    </div>
+                  </div>
                 </div>
               )}
             </div>
@@ -427,7 +629,11 @@ export default function AppLayout({ children }) {
             {/* Notification Bell */}
             <div className="relative">
               <button
-                onClick={() => setNotifOpen(!notifOpen)}
+                onClick={() => {
+                  setNotifOpen((o) => !o);
+                  setThemeMenuOpen(false);
+                  setProfileMenuOpen(false);
+                }}
                 className="relative rounded-xl border border-slate-200 bg-white p-2 text-slate-600 hover:bg-slate-50 hover:text-blue-600 transition-colors cursor-pointer"
               >
                 <Bell className="h-4 w-4" />
@@ -465,21 +671,145 @@ export default function AppLayout({ children }) {
               )}
             </div>
 
-            <div className="hidden sm:flex items-center gap-2.5 pl-2.5 border-l border-slate-200">
-              <div
-                className={cn(
-                  'flex h-8 w-8 items-center justify-center rounded-full bg-gradient-to-br text-white text-xs font-bold shadow-xs',
-                  theme.brandBg
-                )}
+            {/* Interactive User Profile Dropdown */}
+            <div className="relative pl-2 border-l border-slate-200">
+              <button
+                type="button"
+                onClick={() => {
+                  setProfileMenuOpen((o) => !o);
+                  setThemeMenuOpen(false);
+                  setNotifOpen(false);
+                }}
+                className="flex items-center gap-2.5 rounded-2xl px-2 py-1 hover:bg-slate-100/90 transition-all cursor-pointer"
               >
-                {initials}
-              </div>
-              <div className="text-left">
-                <div className="text-xs font-bold text-slate-900">{user?.name}</div>
-                <div className="text-[10px] font-medium text-slate-500 capitalize">
-                  {user?.roles?.[0]?.replace('_', ' ')}
+                <div
+                  className={cn(
+                    'flex h-8 w-8 items-center justify-center rounded-full bg-gradient-to-br text-white text-xs font-bold shadow-xs',
+                    theme.brandBg
+                  )}
+                >
+                  {initials}
                 </div>
-              </div>
+                <div className="hidden sm:block text-left">
+                  <div className="text-xs font-bold text-slate-900">{user?.name}</div>
+                  <div className="text-[10px] font-medium text-slate-500 capitalize">
+                    {user?.roles?.[0]?.replace('_', ' ')}
+                  </div>
+                </div>
+                <ChevronDown
+                  className={cn(
+                    'hidden sm:block h-3.5 w-3.5 text-slate-400 transition-transform duration-150',
+                    profileMenuOpen && 'rotate-180 text-blue-600'
+                  )}
+                />
+              </button>
+
+              {profileMenuOpen && (
+                <div className="absolute right-0 mt-2 w-64 rounded-2xl border border-slate-200 bg-white shadow-2xl p-2.5 z-50 animate-scale-in space-y-1.5">
+                  <div className="rounded-xl bg-slate-50 border border-slate-100 p-3">
+                    <div className="flex items-center gap-2.5">
+                      <div
+                        className={cn(
+                          'flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-gradient-to-br text-white text-xs font-bold shadow-xs',
+                          theme.brandBg
+                        )}
+                      >
+                        {initials}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-xs font-extrabold text-slate-900 truncate">{user?.name}</div>
+                        <div className="text-[11px] text-slate-500 truncate">{user?.email}</div>
+                      </div>
+                    </div>
+                    <div className="mt-2 pt-2 border-t border-slate-200/70 flex flex-wrap items-center gap-1.5">
+                      <Badge tone="indigo">
+                        <UserCheck className="h-3 w-3" /> {user?.roles?.[0]?.replace('_', ' ')}
+                      </Badge>
+                      <Badge tone="slate">{user?.tenant?.name || 'Platform Global'}</Badge>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProfileMenuOpen(false);
+                      navigate(getHomeRoute());
+                    }}
+                    className="w-full flex items-center gap-2.5 rounded-xl px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-blue-50 hover:text-blue-700 transition-colors cursor-pointer"
+                  >
+                    <LayoutDashboard className="h-3.5 w-3.5 text-blue-600" /> Workspace Home
+                  </button>
+
+                  {!hasRole('super_admin') && (hasPermission('institute.manage') || hasPermission('users.manage')) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProfileMenuOpen(false);
+                        navigate('/settings');
+                      }}
+                      className="w-full flex items-center gap-2.5 rounded-xl px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-blue-50 hover:text-blue-700 transition-colors cursor-pointer"
+                    >
+                      <Settings className="h-3.5 w-3.5 text-slate-500" /> Settings &amp; Branding
+                    </button>
+                  )}
+
+                  {user?.tenant?.slug && (
+                    <a
+                      href={`/site/${user.tenant.slug}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      onClick={() => setProfileMenuOpen(false)}
+                      className="w-full flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-emerald-50 hover:text-emerald-700 transition-colors"
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <Globe className="h-3.5 w-3.5 text-emerald-600" /> Public Institute Site
+                      </span>
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      toggleSidebarMode(isDarkSidebar ? 'light' : 'dark');
+                    }}
+                    className="w-full flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 transition-colors cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Palette className="h-3.5 w-3.5 text-indigo-600" /> Switch Sidebar Theme
+                    </span>
+                    <span className="text-[10px] font-bold uppercase text-indigo-600">
+                      {isDarkSidebar ? 'Light' : 'Dark'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProfileMenuOpen(false);
+                      setPassModalOpen(true);
+                    }}
+                    className="w-full flex items-center gap-2.5 rounded-xl px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-blue-50 hover:text-blue-700 transition-colors cursor-pointer"
+                  >
+                    <KeyRound className="h-3.5 w-3.5 text-amber-600" /> Change Password
+                  </button>
+
+                  <div className="pt-1 border-t border-slate-100">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setProfileMenuOpen(false);
+                        disconnectChatSocket();
+                        navigate('/login', { replace: true, state: null });
+                        await logout();
+                      }}
+                      className="w-full flex items-center gap-2.5 rounded-xl px-3 py-2 text-xs font-bold text-rose-600 hover:bg-rose-50 transition-colors cursor-pointer"
+                    >
+                      <LogOut className="h-3.5 w-3.5" /> Sign Out
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         </header>
@@ -488,6 +818,47 @@ export default function AppLayout({ children }) {
           {children}
         </main>
       </div>
+
+      {/* Change Password Modal */}
+      <Modal
+        open={passModalOpen}
+        onClose={() => setPassModalOpen(false)}
+        title="Change Account Password"
+        subtitle={`Updating credentials for ${user?.email || ''}`}
+        size="sm"
+      >
+        <form onSubmit={handleChangePassword} className="space-y-3.5">
+          <Input
+            label="Current Password *"
+            type="password"
+            value={passForm.currentPassword}
+            onChange={(e) => setPassForm({ ...passForm, currentPassword: e.target.value })}
+            required
+          />
+          <Input
+            label="New Password (min 8 chars) *"
+            type="password"
+            value={passForm.newPassword}
+            onChange={(e) => setPassForm({ ...passForm, newPassword: e.target.value })}
+            required
+          />
+          <Input
+            label="Confirm New Password *"
+            type="password"
+            value={passForm.confirmPassword}
+            onChange={(e) => setPassForm({ ...passForm, confirmPassword: e.target.value })}
+            required
+          />
+          <div className="flex justify-end gap-2 pt-2">
+            <Button type="button" variant="secondary" onClick={() => setPassModalOpen(false)}>
+              Cancel
+            </Button>
+            <Button type="submit" disabled={passSaving}>
+              {passSaving ? 'Updating...' : 'Update Password'}
+            </Button>
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 }

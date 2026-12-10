@@ -24,6 +24,7 @@ const communicationRoutes = require('./modules/communication/communication.route
 const { automationRouter, webhookRouter } = require('./modules/automation/automation.routes');
 const analyticsRoutes = require('./modules/analytics/analytics.routes');
 const testsRoutes = require('./modules/tests/tests.routes');
+const chatRoutes = require('./modules/chat/chat.routes');
 
 const app = express();
 
@@ -146,6 +147,7 @@ app.use('/api/v1/communication', communicationRoutes);
 app.use('/api/v1/automation', automationRouter);
 app.use('/api/v1/analytics', analyticsRoutes);
 app.use('/api/v1/tests', testsRoutes);
+app.use('/api/v1/chat', chatRoutes);
 
 app.use((_req, res) => {
   res.status(404).json({

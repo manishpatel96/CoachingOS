@@ -13,9 +13,12 @@ import {
   Calendar,
   Megaphone,
   Plus,
+  FileText,
+  MessageSquare,
 } from 'lucide-react';
 import api, { downloadProtectedFile } from '../services/api';
 import { useToast } from '../components/ui/Toast';
+import { useAuth } from '../app/AuthContext';
 import {
   Button,
   Card,
@@ -29,11 +32,14 @@ import {
   Modal,
   Input,
   Textarea,
+  PageHero,
   formatINR,
 } from '../components/ui/Primitives';
 
 export default function StudentPortalPage() {
   const { toast } = useToast();
+  const { hasRole, hasPermission } = useAuth();
+  const canDownloadReceipt = hasRole('student') || hasRole('parent') || hasPermission('fees.view');
   const [dash, setDash] = useState(null);
   const [onlineTests, setOnlineTests] = useState([]);
   const [leaveOpen, setLeaveOpen] = useState(false);
@@ -81,22 +87,30 @@ export default function StudentPortalPage() {
 
   return (
     <div className="space-y-6">
-      <div className="rounded-3xl bg-gradient-to-r from-sky-600 via-blue-600 to-indigo-700 p-6 text-white shadow-xl flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <div className="inline-flex items-center gap-1.5 rounded-full bg-white/15 border border-white/20 px-3 py-1 text-[11px] font-semibold mb-2">
-            <Sparkles className="h-3 w-3 text-amber-300" /> Student Learning &amp; AI Test Portal
-          </div>
-          <h1 className="text-2xl font-extrabold flex items-center gap-2">
-            <GraduationCap className="h-6 w-6" /> Welcome, {st.name}
-          </h1>
-          <p className="text-xs text-blue-100 mt-1">
-            Enrollment ID: <span className="font-mono font-bold text-white">{st.enrollment_id}</span> • {st.batch_name} ({st.timing_label})
-          </p>
-        </div>
-        <Button variant="secondary" size="sm" onClick={() => setLeaveOpen(true)}>
-          <Plus className="h-4 w-4 text-blue-600" /> Apply for Leave
-        </Button>
-      </div>
+      <PageHero
+        badge="Student Learning & AI Test Portal"
+        icon={GraduationCap}
+        title="Welcome back,"
+        highlight={st.name}
+        subtitle={`Enrollment ID: ${st.enrollment_id} • ${st.batch_name || 'Assigned Batch'} (${st.timing_label || 'Regular'})`}
+        pills={[
+          { label: 'Attendance', value: `${attPct}%`, className: 'text-emerald-200' },
+          { label: 'Live Online Tests', value: onlineTests.length, className: 'text-cyan-200' },
+          { label: 'Fee Due', value: formatINR(due), className: 'text-amber-200' },
+        ]}
+        actions={
+          <>
+            <Link to="/chat">
+              <Button size="sm" className="btn-shine shadow-md">
+                <MessageSquare className="h-4 w-4" /> Chat with Faculty
+              </Button>
+            </Link>
+            <Button variant="secondary" size="sm" onClick={() => setLeaveOpen(true)}>
+              <Plus className="h-4 w-4 text-blue-600" /> Apply for Leave
+            </Button>
+          </>
+        }
+      />
 
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <StatCard title="Attendance Rate" value={<AnimatedNumber value={attPct} suffix="%" />} subtext={`${presentCnt} / ${dash.attendance?.length || 0} sessions`} icon={CalendarCheck} tone="emerald" delayClass="stagger-1" />
@@ -124,7 +138,15 @@ export default function StudentPortalPage() {
                   <span className="font-bold text-emerald-700">Score: {t.score}/{t.max_score} (Rank #{t.rank_in_test || '-'})</span>
                   <div className="flex gap-1.5">
                     <Link to={`/take-test/${t.id}`}><Button size="xs" variant="secondary">Review</Button></Link>
-                    <Button size="xs" variant="outline" onClick={() => downloadProtectedFile(`/tests/attempts/${t.attempt_id}/marksheet.pdf`, `Marksheet-${st.enrollment_id}.pdf`)}>
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      onClick={() =>
+                        downloadProtectedFile(`/tests/attempts/${t.attempt_id}/marksheet.pdf`, `Marksheet-${st.enrollment_id}.pdf`).catch(
+                          () => toast('Failed to download marksheet PDF', 'error')
+                        )
+                      }
+                    >
                       <Download className="h-3.5 w-3.5" />
                     </Button>
                   </div>
@@ -149,7 +171,15 @@ export default function StudentPortalPage() {
                   <div className="font-bold text-slate-900">{r.exam_title}</div>
                   <div className="text-slate-500">{r.total_marks}/{r.max_total_marks} ({r.percentage}%) • Rank #{r.rank_in_exam}</div>
                 </div>
-                <Button size="xs" variant="outline" onClick={() => downloadProtectedFile(`/exams/${r.exam_id}/students/${st.id}/rank-card.pdf`, `RankCard-${st.enrollment_id}.pdf`)}>
+                <Button
+                  size="xs"
+                  variant="outline"
+                  onClick={() =>
+                    downloadProtectedFile(`/exams/${r.exam_id}/students/${st.id}/rank-card.pdf`, `RankCard-${st.enrollment_id}.pdf`).catch(
+                      () => toast('Failed to download Rank Card PDF', 'error')
+                    )
+                  }
+                >
                   <Download className="h-3.5 w-3.5" /> Rank Card PDF
                 </Button>
               </div>
@@ -186,6 +216,42 @@ export default function StudentPortalPage() {
         </Card>
 
         <Card>
+          <CardHeader><CardTitle className="flex items-center gap-2"><FileText className="h-4 w-4 text-indigo-600" /> Study Material &amp; Subject PDFs</CardTitle></CardHeader>
+          <CardContent className="divide-y divide-slate-100 text-xs">
+            {dash.studyMaterials?.length ? dash.studyMaterials.map((m) => (
+              <div key={m.id} className="py-2.5 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="font-bold text-slate-900 truncate">{m.title}</div>
+                  <div className="text-slate-500 truncate">
+                    {m.subject_name || m.resource_type.replace('_', ' ')} • {m.author || 'Faculty'}
+                    {m.file_size ? ` • ${(m.file_size / 1024).toFixed(0)} KB` : ''}
+                  </div>
+                </div>
+                {m.has_file ? (
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    onClick={() =>
+                      downloadProtectedFile(m.download_url, m.file_name || `${m.title}.pdf`).catch(() =>
+                        toast('Failed to download study PDF', 'error')
+                      )
+                    }
+                  >
+                    <Download className="h-3.5 w-3.5" /> Download PDF
+                  </Button>
+                ) : m.file_url ? (
+                  <a href={m.file_url} target="_blank" rel="noreferrer">
+                    <Button size="xs" variant="outline">Open</Button>
+                  </a>
+                ) : (
+                  <Badge tone="slate">{m.resource_type.replace('_', ' ')}</Badge>
+                )}
+              </div>
+            )) : <p className="py-4 text-slate-400">No study PDFs uploaded for your batch yet</p>}
+          </CardContent>
+        </Card>
+
+        <Card>
           <CardHeader><CardTitle className="flex items-center gap-2"><Megaphone className="h-4 w-4 text-amber-600" /> Fee Receipts &amp; Institute Notices</CardTitle></CardHeader>
           <CardContent className="divide-y divide-slate-100 text-xs">
             {dash.payments?.slice(0, 3).map((p) => (
@@ -194,9 +260,21 @@ export default function StudentPortalPage() {
                   <span className="font-bold text-slate-900">{formatINR(p.amount)}</span>
                   <span className="text-slate-500"> • {p.receipt_no}</span>
                 </div>
-                <Button size="xs" variant="secondary" onClick={() => downloadProtectedFile(`/fees/payments/${p.id}/receipt.pdf`, `Receipt-${p.receipt_no}.pdf`)}>
-                  <Download className="h-3.5 w-3.5" /> Receipt PDF
-                </Button>
+                {canDownloadReceipt ? (
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    onClick={() =>
+                      downloadProtectedFile(`/fees/payments/${p.id}/receipt.pdf`, `Receipt-${p.receipt_no}.pdf`).catch(() =>
+                        toast('Failed to download Receipt PDF', 'error')
+                      )
+                    }
+                  >
+                    <Download className="h-3.5 w-3.5" /> Receipt PDF
+                  </Button>
+                ) : (
+                  <Badge tone="slate">{p.verification_status}</Badge>
+                )}
               </div>
             ))}
             {dash.notices?.slice(0, 3).map((n) => (

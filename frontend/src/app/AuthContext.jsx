@@ -6,6 +6,7 @@ const AuthContext = createContext(null);
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [justLoggedOut, setJustLoggedOut] = useState(false);
   const hadSessionRef = useRef(false);
 
   const fetchMe = useCallback(async () => {
@@ -41,6 +42,7 @@ export function AuthProvider({ children }) {
     const res = await api.post('/auth/login', { email, password, deviceType: 'web' });
     const { user: u } = res.data.data;
     hadSessionRef.current = true;
+    setJustLoggedOut(false);
     setUser(u);
     return u;
   };
@@ -49,12 +51,14 @@ export function AuthProvider({ children }) {
     const res = await api.post('/auth/register-institute', payload);
     const { user: u } = res.data.data;
     hadSessionRef.current = true;
+    setJustLoggedOut(false);
     setUser(u);
     return u;
   };
 
   const logout = async () => {
     hadSessionRef.current = false;
+    setJustLoggedOut(true);
     try {
       await api.post('/auth/logout', {});
     } catch {
@@ -81,6 +85,7 @@ export function AuthProvider({ children }) {
       value={{
         user,
         loading,
+        justLoggedOut,
         login,
         logout,
         registerInstitute,

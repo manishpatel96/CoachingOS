@@ -288,14 +288,15 @@ async function buildStudentDashboardData(tenantId, studentId) {
     [tenantId, studentId]
   );
   const onlineTests = await db.query(
-    `SELECT ot.id, ot.title, ot.subject, ot.duration_minutes, ot.total_marks, ot.status,
+    `SELECT ot.id, ot.title, ot.subject, ot.duration_minutes, ot.total_marks, ot.status, ot.batch_id,
             ta.id AS attempt_id, ta.status AS attempt_status, ta.score, ta.max_score, ta.percentage,
             ta.rank_in_test, ta.tab_switch_count, ta.copy_attempt_count, ta.submitted_at
      FROM online_tests ot
      LEFT JOIN test_attempts ta ON ta.test_id = ot.id AND ta.student_id = ?
      WHERE ot.tenant_id = ? AND ot.status IN ('live', 'completed')
-     ORDER BY ot.created_at DESC LIMIT 10`,
-    [studentId, tenantId]
+       AND (ot.batch_id IS NULL OR (? IS NOT NULL AND ot.batch_id = ?))
+     ORDER BY ot.created_at DESC LIMIT 20`,
+    [studentId, tenantId, student.batch_id || null, student.batch_id || null]
   );
   const timetable = student.batch_id
     ? await db.query(
@@ -307,6 +308,29 @@ async function buildStudentDashboardData(tenantId, studentId) {
       )
     : [];
 
+  const studyMaterials = await db.query(
+    `SELECT l.id, l.title, l.author, l.resource_type, l.subject_name, l.course_id, l.batch_id,
+            l.file_name, l.file_size, l.mime_type, l.file_url, l.created_at,
+            CASE WHEN l.file_path IS NOT NULL THEN 1 ELSE 0 END AS has_file,
+            c.name AS course_name, b.name AS batch_name
+     FROM library_resources l
+     LEFT JOIN courses c ON c.id = l.course_id
+     LEFT JOIN batches b ON b.id = l.batch_id
+     WHERE l.tenant_id = ? AND l.status = 'available'
+       AND (
+         (l.batch_id IS NULL AND l.course_id IS NULL)
+         OR (? IS NOT NULL AND l.batch_id = ?)
+         OR (l.batch_id IS NULL AND ? IS NOT NULL AND l.course_id = ?)
+       )
+     ORDER BY l.created_at DESC LIMIT 30`,
+    [tenantId, student.batch_id || null, student.batch_id || null, student.course_id || null, student.course_id || null]
+  );
+
+  const leaveRequests = await db.query(
+    'SELECT * FROM leave_requests WHERE tenant_id = ? AND student_id = ? ORDER BY created_at DESC LIMIT 10',
+    [tenantId, studentId]
+  );
+
   return {
     student,
     feeAccount,
@@ -316,8 +340,13 @@ async function buildStudentDashboardData(tenantId, studentId) {
     results,
     onlineTests,
     timetable,
+    studyMaterials: studyMaterials.map((m) => ({
+      ...m,
+      download_url: m.has_file ? `/institute/library/${m.id}/download` : m.file_url || null,
+    })),
     lessonPlans,
     assignments,
+    leaveRequests,
     notices,
     commLogs,
   };

@@ -1,5 +1,6 @@
 const express = require('express');
 const db = require('../../config/database');
+const AppError = require('../../utils/AppError');
 const asyncHandler = require('../../utils/asyncHandler');
 const { isTeacherOnly, getTeacherBatchIds, requireStaff } = require('../../utils/accessScope');
 const { streamAnalyticsSummaryPdf } = require('../../utils/pdfGenerator');
@@ -10,7 +11,15 @@ const { requireTenantContext } = require('../../middleware/tenantContext');
 const router = express.Router();
 router.use(authenticate, requireTenantContext);
 
+function escapeCsvCell(val) {
+  const s = String(val ?? '');
+  const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+  return `"${safe.replace(/"/g, '""')}"`;
+}
+
 async function computeReportsPayload(tenantId, period = 'monthly') {
+  const cleanPeriod = ['weekly', 'monthly', 'yearly'].includes(period) ? period : 'monthly';
+
   const studentTotals = await db.queryOne(
     "SELECT COUNT(*) AS total, SUM(status = 'active') AS active_cnt FROM students WHERE tenant_id = ?",
     [tenantId]
@@ -25,7 +34,7 @@ async function computeReportsPayload(tenantId, period = 'monthly') {
   );
   const avgAttendance = attSummary?.total_marks
     ? Number(((attSummary.present_marks / attSummary.total_marks) * 100).toFixed(1))
-    : 87.6;
+    : 0;
 
   const feeSummary = await db.queryOne(
     `SELECT COALESCE(SUM(net_fee), 0) AS total_net,
@@ -42,35 +51,59 @@ async function computeReportsPayload(tenantId, period = 'monthly') {
   );
   const examPassRate = examSummary?.total_res
     ? Number(((examSummary.pass_cnt / examSummary.total_res) * 100).toFixed(1))
-    : 92.4;
+    : 0;
 
-  // Student Attendance Report (Last 5 weeks or buckets)
-  const attBuckets = await db.query(
-    `SELECT DATE_FORMAT(attendance_date, '%b %d') AS label,
-            SUM(status IN ('present', 'late')) AS present,
-            SUM(status = 'absent') AS absent,
-            SUM(status = 'leave') AS on_leave
-     FROM attendance_records
-     WHERE tenant_id = ?
-     GROUP BY attendance_date
-     ORDER BY attendance_date DESC
-     LIMIT 6`,
+  const totalExportsRow = await db.queryOne(
+    'SELECT COUNT(*) AS cnt FROM report_exports WHERE tenant_id = ?',
     [tenantId]
   );
+
+  // Student Attendance Report grouped/limited by selected period
+  const attSql =
+    cleanPeriod === 'yearly'
+      ? `SELECT DATE_FORMAT(attendance_date, '%b %Y') AS label,
+                DATE_FORMAT(attendance_date, '%Y-%m') AS sort_k,
+                SUM(status IN ('present', 'late')) AS present,
+                SUM(status = 'absent') AS absent,
+                SUM(status = 'leave') AS on_leave
+         FROM attendance_records
+         WHERE tenant_id = ?
+         GROUP BY sort_k, label
+         ORDER BY sort_k DESC
+         LIMIT 12`
+      : `SELECT DATE_FORMAT(attendance_date, '%b %d') AS label,
+                attendance_date AS sort_k,
+                SUM(status IN ('present', 'late')) AS present,
+                SUM(status = 'absent') AS absent,
+                SUM(status = 'leave') AS on_leave
+         FROM attendance_records
+         WHERE tenant_id = ?
+         GROUP BY attendance_date
+         ORDER BY attendance_date DESC
+         LIMIT ${cleanPeriod === 'weekly' ? 6 : 10}`;
+  const attBuckets = await db.query(attSql, [tenantId]);
   attBuckets.reverse();
 
-  // Fee Collection Report by Month
-  const feeMonthly = await db.query(
-    `SELECT DATE_FORMAT(paid_at, '%b %Y') AS month_label,
-            DATE_FORMAT(paid_at, '%Y-%m') AS ym,
-            COALESCE(SUM(amount), 0) AS collected
-     FROM fee_payments
-     WHERE tenant_id = ? AND verification_status = 'verified'
-     GROUP BY ym, month_label
-     ORDER BY ym ASC
-     LIMIT 6`,
-    [tenantId]
-  );
+  // Fee Collection Report grouped by selected period
+  const feeSql =
+    cleanPeriod === 'weekly'
+      ? `SELECT CONCAT('Wk ', DATE_FORMAT(MIN(paid_at), '%b %d')) AS month_label,
+                YEARWEEK(paid_at, 1) AS ym,
+                COALESCE(SUM(amount), 0) AS collected
+         FROM fee_payments
+         WHERE tenant_id = ? AND verification_status = 'verified'
+         GROUP BY ym
+         ORDER BY ym ASC
+         LIMIT 8`
+      : `SELECT DATE_FORMAT(paid_at, '%b %Y') AS month_label,
+                DATE_FORMAT(paid_at, '%Y-%m') AS ym,
+                COALESCE(SUM(amount), 0) AS collected
+         FROM fee_payments
+         WHERE tenant_id = ? AND verification_status = 'verified'
+         GROUP BY ym, month_label
+         ORDER BY ym ASC
+         LIMIT ${cleanPeriod === 'yearly' ? 12 : 6}`;
+  const feeMonthly = await db.query(feeSql, [tenantId]);
 
   const overdueTotals = await db.queryOne(
     `SELECT
@@ -139,22 +172,30 @@ async function computeReportsPayload(tenantId, period = 'monthly') {
      WHERE e.tenant_id = ?
      GROUP BY e.id
      ORDER BY e.exam_date ASC
-     LIMIT 6`,
+     LIMIT ${cleanPeriod === 'weekly' ? 4 : cleanPeriod === 'yearly' ? 12 : 6}`,
     [tenantId]
   );
 
   // Enrollment Growth
-  const enrollmentGrowth = await db.query(
-    `SELECT DATE_FORMAT(admission_date, '%b %Y') AS month_label,
-            DATE_FORMAT(admission_date, '%Y-%m') AS ym,
-            COUNT(*) AS new_admissions
-     FROM students
-     WHERE tenant_id = ?
-     GROUP BY ym, month_label
-     ORDER BY ym ASC
-     LIMIT 6`,
-    [tenantId]
-  );
+  const growthSql =
+    cleanPeriod === 'weekly'
+      ? `SELECT CONCAT('Wk ', DATE_FORMAT(MIN(admission_date), '%b %d')) AS month_label,
+                YEARWEEK(admission_date, 1) AS ym,
+                COUNT(*) AS new_admissions
+         FROM students
+         WHERE tenant_id = ?
+         GROUP BY ym
+         ORDER BY ym ASC
+         LIMIT 8`
+      : `SELECT DATE_FORMAT(admission_date, '%b %Y') AS month_label,
+                DATE_FORMAT(admission_date, '%Y-%m') AS ym,
+                COUNT(*) AS new_admissions
+         FROM students
+         WHERE tenant_id = ?
+         GROUP BY ym, month_label
+         ORDER BY ym ASC
+         LIMIT ${cleanPeriod === 'yearly' ? 12 : 6}`;
+  const enrollmentGrowth = await db.query(growthSql, [tenantId]);
   let runningStudents = 0;
   const formattedGrowth = enrollmentGrowth.map((row) => {
     runningStudents += Number(row.new_admissions);
@@ -186,20 +227,34 @@ async function computeReportsPayload(tenantId, period = 'monthly') {
     "SELECT COUNT(*) AS cnt FROM enquiries WHERE tenant_id = ? AND status IN ('new', 'contacted')",
     [tenantId]
   );
-
-  const recentExports = await db.query(
-    'SELECT * FROM report_exports WHERE tenant_id = ? ORDER BY created_at DESC LIMIT 6',
+  const pendingExamsPublish = await db.queryOne(
+    "SELECT COUNT(*) AS cnt FROM exams WHERE tenant_id = ? AND status != 'published'",
     [tenantId]
   );
 
+  const recentExports = await db.query(
+    'SELECT * FROM report_exports WHERE tenant_id = ? ORDER BY created_at DESC LIMIT 8',
+    [tenantId]
+  );
+
+  const totalNet = Number(feeSummary?.total_net || 0);
+  const totalPaid = Number(feeSummary?.total_paid || 0);
+  const collectionRate = totalNet > 0 ? Math.round((totalPaid / totalNet) * 100) : 0;
+
   return {
-    period,
+    period: cleanPeriod,
     kpis: {
       totalStudents: Number(studentTotals?.active_cnt || 0),
+      totalEnrolled: Number(studentTotals?.total || 0),
       avgAttendance,
-      feesCollected: Number(feeSummary?.total_paid || 0),
-      pendingFees: Math.max(0, Number(feeSummary?.total_net || 0) - Number(feeSummary?.total_paid || 0)),
+      totalMarksLogged: Number(attSummary?.total_marks || 0),
+      feesCollected: totalPaid,
+      totalFeeBilled: totalNet,
+      collectionRate,
+      pendingFees: Math.max(0, totalNet - totalPaid),
       examPassRate,
+      examsEvaluated: Number(examSummary?.total_res || 0),
+      totalReportsGenerated: Number(totalExportsRow?.cnt || 0),
     },
     studentAttendanceReport: attBuckets,
     feeCollectionReport: feeMonthly.map((m) => ({
@@ -213,11 +268,12 @@ async function computeReportsPayload(tenantId, period = 'monthly') {
     examResultAnalytics: examAnalytics,
     enrollmentGrowth: formattedGrowth,
     pendingTasks: [
-      { label: 'Fee Follow-ups', count: Number(pendingFeeFollowups?.cnt || 0), tone: 'rose', route: '/fees' },
-      { label: 'UPI Verifications', count: Number(pendingVerifications?.cnt || 0), tone: 'amber', route: '/fees' },
-      { label: 'Parent Visits & Calls', count: Number(pendingVisits?.cnt || 0), tone: 'indigo', route: '/admissions' },
-      { label: 'Open Enquiries', count: Number(pendingEnquiries?.cnt || 0), tone: 'blue', route: '/admissions' },
-      { label: 'Leave Requests', count: Number(pendingLeaves?.cnt || 0), tone: 'emerald', route: '/academics' },
+      { label: 'Fee Follow-ups', count: Number(pendingFeeFollowups?.cnt || 0), tone: 'rose', route: '/fees', permission: 'fees.view' },
+      { label: 'UPI Verifications', count: Number(pendingVerifications?.cnt || 0), tone: 'amber', route: '/fees', permission: 'fees.view' },
+      { label: 'Parent Visits & Calls', count: Number(pendingVisits?.cnt || 0), tone: 'indigo', route: '/admissions', permission: 'admissions.view' },
+      { label: 'Open Enquiries', count: Number(pendingEnquiries?.cnt || 0), tone: 'blue', route: '/admissions', permission: 'admissions.view' },
+      { label: 'Leave Requests', count: Number(pendingLeaves?.cnt || 0), tone: 'emerald', route: '/academics', permission: 'academics.view' },
+      { label: 'Pending Exam Publish', count: Number(pendingExamsPublish?.cnt || 0), tone: 'purple', route: '/exams', permission: 'exams.view' },
     ],
     recentExports,
   };
@@ -279,12 +335,14 @@ router.get(
   '/export.pdf',
   requirePermissions('analytics.view'),
   asyncHandler(async (req, res) => {
+    const period = ['weekly', 'monthly', 'yearly'].includes(req.query.period) ? req.query.period : 'monthly';
     const tenant = await db.queryOne('SELECT * FROM tenants WHERE id = ?', [req.tenantId]);
-    const data = await computeReportsPayload(req.tenantId, req.query.period || 'monthly');
+    const data = await computeReportsPayload(req.tenantId, period);
+    const title = `Executive Analytics (${period.charAt(0).toUpperCase() + period.slice(1)})`;
     await db.query(
       `INSERT INTO report_exports (tenant_id, title, report_type, format, file_size_label, generated_by)
-       VALUES (?, 'Executive Analytics Report', 'analytics', 'pdf', '480 KB', ?)`,
-      [req.tenantId, req.user.id]
+       VALUES (?, ?, 'analytics', 'pdf', '480 KB', ?)`,
+      [req.tenantId, title, req.user.id]
     );
     streamAnalyticsSummaryPdf(res, {
       tenant,
@@ -300,20 +358,70 @@ router.get(
   '/export.csv',
   requirePermissions('analytics.view'),
   asyncHandler(async (req, res) => {
-    const data = await computeReportsPayload(req.tenantId, 'monthly');
+    const type = ['attendance', 'fees', 'teachers', 'batch_performance'].includes(req.query.type)
+      ? req.query.type
+      : 'batch_performance';
+    const period = ['weekly', 'monthly', 'yearly'].includes(req.query.period) ? req.query.period : 'monthly';
+
+    if (type === 'fees' && !req.user.permissions.includes('fees.view') && !req.user.roles.includes('super_admin')) {
+      throw new AppError('Forbidden: missing fees.view permission for Fee Collection export', 403, 'FORBIDDEN');
+    }
+
+    const data = await computeReportsPayload(req.tenantId, period);
+    let title = 'Batch Performance Report';
+    let filename = 'CoachingOS-Batch-Report.csv';
+    const lines = [];
+
+    if (type === 'attendance') {
+      title = 'Attendance Trend Report';
+      filename = `CoachingOS-Attendance-${period}.csv`;
+      lines.push('Period Bucket,Present,Absent,On Leave,Attendance %');
+      for (const a of data.studentAttendanceReport) {
+        const p = Number(a.present || 0);
+        const ab = Number(a.absent || 0);
+        const lv = Number(a.on_leave || 0);
+        const tot = p + ab + lv;
+        const pct = tot > 0 ? ((p / tot) * 100).toFixed(1) : '0.0';
+        lines.push(`${escapeCsvCell(a.label)},${p},${ab},${lv},${pct}%`);
+      }
+    } else if (type === 'fees') {
+      title = 'Fee Collection Summary';
+      filename = `CoachingOS-Fee-Collection-${period}.csv`;
+      lines.push('Period Bucket,Collected INR,Pending Estimate INR,Overdue Estimate INR');
+      for (const f of data.feeCollectionReport) {
+        lines.push(`${escapeCsvCell(f.month)},${f.collected},${f.pending},${f.overdue}`);
+      }
+    } else if (type === 'teachers') {
+      title = 'Teacher Workload Report';
+      filename = `CoachingOS-Teacher-Workload-${period}.csv`;
+      lines.push('Teacher Name,Role / Subject,Batches Assigned,Active Students,Assignments,Workload %');
+      for (const t of data.teacherWorkload) {
+        lines.push(
+          `${escapeCsvCell(t.name)},${escapeCsvCell(t.subject || 'Faculty')},${Number(t.classes || 0)},${Number(
+            t.students || 0
+          )},${Number(t.assignments || 0)},${Number(t.workloadPct || 0)}%`
+        );
+      }
+    } else {
+      lines.push('Batch,Students,Avg Attendance %,Avg Test Score %,Pass Rate %');
+      for (const b of data.batchWisePerformance) {
+        lines.push(
+          `${escapeCsvCell(b.batchName)},${b.totalStudents},${b.avgAttendance},${b.avgTestScore},${b.passRate}`
+        );
+      }
+    }
+
+    const csvBody = lines.join('\n');
+    const sizeLabel = `${Math.max(1, Math.round(Buffer.byteLength(csvBody, 'utf8') / 1024))} KB`;
     await db.query(
       `INSERT INTO report_exports (tenant_id, title, report_type, format, file_size_label, generated_by)
-       VALUES (?, 'Batch Performance CSV', 'batch_performance', 'csv', '120 KB', ?)`,
-      [req.tenantId, req.user.id]
+       VALUES (?, ?, ?, 'csv', ?, ?)`,
+      [req.tenantId, title, type, sizeLabel, req.user.id]
     );
 
-    const lines = ['Batch,Students,Avg Attendance %,Avg Test Score %,Pass Rate %'];
-    for (const b of data.batchWisePerformance) {
-      lines.push(`"${b.batchName}",${b.totalStudents},${b.avgAttendance},${b.avgTestScore},${b.passRate}`);
-    }
-    res.setHeader('Content-Type', 'text/csv');
-    res.setHeader('Content-Disposition', 'attachment; filename="CoachingOS-Batch-Report.csv"');
-    res.send(lines.join('\n'));
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.send(csvBody);
   })
 );
 
@@ -356,6 +464,142 @@ router.get(
     );
 
     res.json({ success: true, data: { students, batches, assignments } });
+  })
+);
+
+// GET /api/v1/analytics/faculty-dashboard
+router.get(
+  '/faculty-dashboard',
+  requireStaff,
+  asyncHandler(async (req, res) => {
+    const teacherScoped = isTeacherOnly(req);
+    const teacherBatches = teacherScoped ? await getTeacherBatchIds(req) : [];
+
+    const todayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    const todayDay = todayNames[new Date().getDay()];
+    const todayDate = new Date().toISOString().slice(0, 10);
+
+    let batches = [];
+    if (!teacherScoped || teacherBatches.length > 0) {
+      const batchFilter = teacherScoped
+        ? ` AND b.id IN (${teacherBatches.map(() => '?').join(',')})`
+        : '';
+      const batchParams = teacherScoped ? [todayDate, req.tenantId, ...teacherBatches] : [todayDate, req.tenantId];
+
+      batches = await db.query(
+        `SELECT b.*, br.name AS branch_name, c.name AS course_name, u.name AS teacher_name,
+                (SELECT COUNT(*) FROM students s WHERE s.batch_id = b.id AND s.tenant_id = b.tenant_id AND s.status = 'active') AS student_count,
+                (SELECT COUNT(*) FROM attendance_records ar WHERE ar.batch_id = b.id AND ar.tenant_id = b.tenant_id AND ar.attendance_date = ?) AS today_marked_count,
+                (SELECT SUM(ar.status IN ('present','late')) FROM attendance_records ar WHERE ar.batch_id = b.id AND ar.tenant_id = b.tenant_id AND ar.attendance_date = ?) AS today_present_count
+         FROM batches b
+         LEFT JOIN branches br ON br.id = b.branch_id
+         LEFT JOIN courses c ON c.id = b.course_id
+         LEFT JOIN users u ON u.id = b.teacher_user_id
+         WHERE b.tenant_id = ?${batchFilter}
+         ORDER BY b.name ASC`,
+        [todayDate, ...batchParams]
+      );
+    }
+
+    const timetable = await db.query(
+      `SELECT t.*, b.name AS batch_name, u.name AS teacher_name
+       FROM timetable_slots t
+       JOIN batches b ON b.id = t.batch_id
+       LEFT JOIN users u ON u.id = t.teacher_user_id
+       WHERE t.tenant_id = ? ${
+         teacherScoped
+           ? teacherBatches.length
+             ? `AND (t.teacher_user_id = ? OR t.batch_id IN (${teacherBatches.map(() => '?').join(',')}))`
+             : 'AND t.teacher_user_id = ?'
+           : ''
+       }
+       ORDER BY FIELD(t.day_of_week, 'Mon','Tue','Wed','Thu','Fri','Sat','Sun'), t.start_time ASC`,
+      teacherScoped ? [req.tenantId, req.user.id, ...teacherBatches] : [req.tenantId]
+    );
+
+    const exams =
+      !teacherScoped || teacherBatches.length > 0
+        ? await db.query(
+            `SELECT e.*, b.name AS batch_name,
+                    (SELECT COUNT(DISTINCT em.student_id) FROM exam_marks em WHERE em.exam_id = e.id AND em.tenant_id = e.tenant_id) AS entered_students
+             FROM exams e
+             LEFT JOIN batches b ON b.id = e.batch_id
+             WHERE e.tenant_id = ? ${
+               teacherScoped ? `AND e.batch_id IN (${teacherBatches.map(() => '?').join(',')})` : ''
+             }
+             ORDER BY e.exam_date DESC LIMIT 12`,
+            teacherScoped ? [req.tenantId, ...teacherBatches] : [req.tenantId]
+          )
+        : [];
+
+    const studyMaterials = await db.query(
+      `SELECT l.id, l.title, l.author, l.subject_name, l.resource_type, l.batch_id, l.course_id,
+              l.file_name, l.file_size, l.file_url, l.created_at,
+              CASE WHEN l.file_path IS NOT NULL THEN 1 ELSE 0 END AS has_file,
+              b.name AS batch_name, c.name AS course_name
+       FROM library_resources l
+       LEFT JOIN batches b ON b.id = l.batch_id
+       LEFT JOIN courses c ON c.id = l.course_id
+       WHERE l.tenant_id = ? ${
+         teacherScoped
+           ? teacherBatches.length
+             ? `AND (l.uploaded_by = ? OR l.batch_id IS NULL OR l.batch_id IN (${teacherBatches.map(() => '?').join(',')}))`
+             : 'AND (l.uploaded_by = ? OR l.batch_id IS NULL)'
+           : ''
+       }
+       ORDER BY l.created_at DESC LIMIT 12`,
+      teacherScoped ? [req.tenantId, req.user.id, ...teacherBatches] : [req.tenantId]
+    );
+
+    const onlineTests =
+      !teacherScoped || teacherBatches.length > 0
+        ? await db.query(
+            `SELECT ot.id, ot.title, ot.subject, ot.status, ot.duration_minutes, ot.total_marks,
+                    (SELECT COUNT(*) FROM test_attempts ta WHERE ta.test_id = ot.id AND ta.status = 'submitted') AS submission_count
+             FROM online_tests ot
+             WHERE ot.tenant_id = ? ${
+               teacherScoped
+                 ? `AND (ot.created_by = ? OR ot.batch_id IN (${teacherBatches.map(() => '?').join(',')}))`
+                 : ''
+             }
+             ORDER BY ot.created_at DESC LIMIT 6`,
+            teacherScoped ? [req.tenantId, req.user.id, ...teacherBatches] : [req.tenantId]
+          )
+        : [];
+
+    const unreadChatRow = await db.queryOne(
+      "SELECT COUNT(*) AS cnt FROM chat_messages WHERE tenant_id = ? AND channel_type = 'direct' AND recipient_user_id = ? AND is_read = 0",
+      [req.tenantId, req.user.id]
+    );
+
+    const totalStudents = batches.reduce((s, b) => s + Number(b.student_count || 0), 0);
+    const todaySlots = timetable.filter((t) => t.day_of_week === todayDay);
+    const pendingExams = exams.filter((e) => e.status !== 'published');
+
+    res.json({
+      success: true,
+      data: {
+        todayDay,
+        todayDate,
+        stats: {
+          assignedBatchesCount: batches.length,
+          totalStudentsCount: totalStudents,
+          classesTodayCount: todaySlots.length,
+          pendingExamsCount: pendingExams.length,
+          notesCount: studyMaterials.length,
+          unreadChatCount: Number(unreadChatRow?.cnt || 0),
+        },
+        batches,
+        timetable,
+        todaySlots,
+        exams,
+        onlineTests,
+        studyMaterials: studyMaterials.map((m) => ({
+          ...m,
+          download_url: m.has_file ? `/institute/library/${m.id}/download` : m.file_url || null,
+        })),
+      },
+    });
   })
 );
 

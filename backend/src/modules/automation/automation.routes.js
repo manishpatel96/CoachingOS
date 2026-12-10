@@ -211,6 +211,19 @@ router.patch(
   })
 );
 
+router.delete(
+  '/instagram/rules/:id',
+  requirePermissions('automation.manage'),
+  asyncHandler(async (req, res) => {
+    const r = await db.query('DELETE FROM instagram_rules WHERE id = ? AND tenant_id = ?', [
+      Number(req.params.id),
+      req.tenantId,
+    ]);
+    if (!r.affectedRows) throw new AppError('Rule not found', 404, 'NOT_FOUND');
+    res.json({ success: true, message: 'Instagram rule deleted' });
+  })
+);
+
 router.post(
   '/workflows/:id/run',
   requirePermissions('automation.manage'),
@@ -233,7 +246,31 @@ router.post(
         "SELECT COUNT(*) AS cnt FROM attendance_records WHERE tenant_id = ? AND status = 'absent' AND attendance_date = CURDATE()",
         [req.tenantId]
       );
-      summary = `Checked daily absentees (${absents?.cnt || 0} records)`;
+      summary = `Checked daily absentees (${absents?.cnt || 0} records today)`;
+    } else if (wf.trigger_event === 'enquiry_created') {
+      const openEnq = await db.queryOne(
+        "SELECT COUNT(*) AS cnt FROM enquiries WHERE tenant_id = ? AND status IN ('new', 'contacted')",
+        [req.tenantId]
+      );
+      summary = `Matched ${openEnq?.cnt || 0} open admission enquiries for follow-up`;
+    } else if (wf.trigger_event === 'exam_published') {
+      const pubExams = await db.queryOne(
+        "SELECT COUNT(*) AS cnt FROM exams WHERE tenant_id = ? AND status = 'published'",
+        [req.tenantId]
+      );
+      summary = `Verified ${pubExams?.cnt || 0} published exam scorecards for notification`;
+    } else if (wf.trigger_event === 'admission_confirmed') {
+      const activeStu = await db.queryOne(
+        "SELECT COUNT(*) AS cnt FROM students WHERE tenant_id = ? AND status = 'active'",
+        [req.tenantId]
+      );
+      summary = `Synced welcome onboarding workflow across ${activeStu?.cnt || 0} active students`;
+    } else if (wf.trigger_event === 'instagram_comment') {
+      const igCnt = await db.queryOne(
+        'SELECT COUNT(*) AS cnt FROM instagram_comment_logs WHERE tenant_id = ?',
+        [req.tenantId]
+      );
+      summary = `Scanned Instagram webhook queue (${igCnt?.cnt || 0} processed comments)`;
     }
 
     await db.query(
@@ -247,6 +284,19 @@ router.post(
     );
 
     res.json({ success: true, data: { summary } });
+  })
+);
+
+router.delete(
+  '/workflows/:id',
+  requirePermissions('automation.manage'),
+  asyncHandler(async (req, res) => {
+    const r = await db.query('DELETE FROM automation_workflows WHERE id = ? AND tenant_id = ?', [
+      Number(req.params.id),
+      req.tenantId,
+    ]);
+    if (!r.affectedRows) throw new AppError('Workflow not found', 404, 'NOT_FOUND');
+    res.json({ success: true, message: 'Workflow deleted' });
   })
 );
 
@@ -311,6 +361,19 @@ router.patch(
     const nextState = rule.is_active ? 0 : 1;
     await db.query('UPDATE instagram_rules SET is_active = ? WHERE id = ?', [nextState, rule.id]);
     res.json({ success: true, data: { is_active: Boolean(nextState) } });
+  })
+);
+
+router.delete(
+  '/instagram/rules/:id',
+  requirePermissions('automation.manage'),
+  asyncHandler(async (req, res) => {
+    const r = await db.query('DELETE FROM instagram_rules WHERE id = ? AND tenant_id = ?', [
+      Number(req.params.id),
+      req.tenantId,
+    ]);
+    if (!r.affectedRows) throw new AppError('Rule not found', 404, 'NOT_FOUND');
+    res.json({ success: true, message: 'Instagram rule deleted' });
   })
 );
 

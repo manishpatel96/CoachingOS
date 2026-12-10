@@ -1,5 +1,6 @@
 const express = require('express');
 const { z } = require('zod');
+const AppError = require('../../utils/AppError');
 const db = require('../../config/database');
 const asyncHandler = require('../../utils/asyncHandler');
 const { optionalId } = require('../../utils/validators');
@@ -169,10 +170,16 @@ router.post(
         }
         if (r.user_id && !seenUserIds.has(r.user_id)) {
           seenUserIds.add(r.user_id);
+          const targetLink =
+            r.type === 'parent'
+              ? '/parent-portal'
+              : r.type === 'student'
+              ? '/student-portal'
+              : '/communication';
           await tx.query(
             `INSERT INTO notifications (tenant_id, user_id, title, body, category, link)
-             VALUES (?, ?, ?, ?, 'notice', '/communication')`,
-            [req.tenantId, r.user_id, body.title, body.message]
+             VALUES (?, ?, ?, ?, 'notice', ?)`,
+            [req.tenantId, r.user_id, body.title, body.message, targetLink]
           );
         }
       }
@@ -181,6 +188,19 @@ router.post(
     });
 
     res.status(201).json({ success: true, data: result });
+  })
+);
+
+router.delete(
+  '/notices/:id',
+  requirePermissions('communication.manage'),
+  asyncHandler(async (req, res) => {
+    const r = await db.query('DELETE FROM notices WHERE id = ? AND tenant_id = ?', [
+      Number(req.params.id),
+      req.tenantId,
+    ]);
+    if (!r.affectedRows) throw new AppError('Notice not found', 404, 'NOT_FOUND');
+    res.json({ success: true, message: 'Notice deleted' });
   })
 );
 

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useParams, Link } from 'react-router-dom';
-import { GraduationCap, Play, Clock, Award, UserPlus, Sparkles, ArrowRight } from 'lucide-react';
+import { GraduationCap, Play, Clock, Award, UserPlus, Sparkles, ArrowRight, Globe } from 'lucide-react';
 import api from '../services/api';
 import { Button, Card, Badge, PageSkeleton, formatINR } from '../components/ui/Primitives';
 
@@ -35,10 +35,18 @@ export default function WhiteLabelAppPage() {
     <div className="min-h-screen bg-slate-50 pb-12">
       {/* Custom Branded Header */}
       <div
-        className="text-white py-10 px-6 shadow-xl"
+        className="relative overflow-hidden text-white py-11 px-6 shadow-2xl"
         style={{ background: `linear-gradient(135deg, ${primary}, ${secondary})` }}
       >
-        <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-4">
+        <div
+          className="absolute inset-0 opacity-15 pointer-events-none"
+          style={{
+            backgroundImage: 'radial-gradient(rgba(255,255,255,0.45) 1px, transparent 1px)',
+            backgroundSize: '22px 22px',
+          }}
+        />
+        <div className="animate-orb absolute -top-16 right-16 h-56 w-56 rounded-full bg-white/15 blur-3xl pointer-events-none" />
+        <div className="relative z-10 max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-4 animate-fade-up">
           <div className="flex items-center gap-4">
             {inst.logo_url ? (
               <img src={inst.logo_url} alt={inst.name} className="h-14 w-14 rounded-2xl object-cover bg-white p-1 shadow-md" />
@@ -57,6 +65,11 @@ export default function WhiteLabelAppPage() {
           </div>
 
           <div className="flex flex-wrap gap-2.5">
+            <Link to={`/site/${inst.slug}`}>
+              <Button variant="secondary" size="sm">
+                <Globe className="h-4 w-4" /> Institute Website
+              </Button>
+            </Link>
             <Link to={`/apply/${inst.slug}`}>
               <Button variant="secondary" size="sm">
                 <UserPlus className="h-4 w-4" /> Online Admission
@@ -108,7 +121,10 @@ export default function WhiteLabelAppPage() {
           <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
             {data.courses?.map((c) => (
               <Card key={c.id} interactive className="p-5">
-                <Badge tone="indigo">{c.category || 'Course'}</Badge>
+                <div className="flex items-center justify-between gap-2">
+                  <Badge tone="indigo">{c.category || 'Course'}</Badge>
+                  {c.course_status === 'upcoming' && <Badge tone="amber">Upcoming</Badge>}
+                </div>
                 <h3 className="mt-2 text-sm font-bold text-slate-900">{c.name}</h3>
                 <div className="mt-2 flex items-center justify-between text-xs text-slate-600">
                   <span>{c.duration_months} Months</span>

@@ -83,20 +83,21 @@ export default function PublicAdmissionPage() {
   return (
     <div className="min-h-screen py-10 px-4 animate-fade-up">
       <div className="max-w-3xl mx-auto space-y-6">
-        <div className="rounded-3xl bg-gradient-to-r from-blue-700 via-indigo-700 to-violet-700 p-6 text-white shadow-xl flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-3.5">
-            <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-white/15 backdrop-blur border border-white/25">
+        <div className="relative overflow-hidden rounded-3xl brand-hero-bg p-6 text-white shadow-2xl flex flex-wrap items-center justify-between gap-4">
+          <div className="animate-orb absolute -top-16 right-10 h-44 w-44 rounded-full bg-white/15 blur-3xl pointer-events-none" />
+          <div className="relative z-10 flex items-center gap-3.5">
+            <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-white/18 backdrop-blur border border-white/25 shadow-inner">
               <GraduationCap className="h-6 w-6" />
             </div>
             <div>
-              <h1 className="text-xl font-extrabold">{info?.institute?.name || 'Loading Institute...'}</h1>
+              <h1 className="text-xl sm:text-2xl font-extrabold">{info?.institute?.name || 'Loading Institute...'}</h1>
               <p className="text-xs text-blue-100">
                 {info?.institute?.city}, {info?.institute?.state} • Online Admission &amp; Enquiry Portal
               </p>
             </div>
           </div>
-          <Link to="/login">
-            <Button variant="secondary" size="sm">
+          <Link to="/login" className="relative z-10">
+            <Button variant="secondary" size="sm" className="btn-shine">
               <ArrowLeft className="h-3.5 w-3.5" /> ERP Login
             </Button>
           </Link>

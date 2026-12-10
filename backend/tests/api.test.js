@@ -9,9 +9,13 @@ const env = require('../src/config/env');
 const errorHandler = require('../src/middleware/errorHandler');
 const { hashToken } = require('../src/utils/jwt');
 const { isEncryptedSecret, parseTenantSettings } = require('../src/utils/crypto');
+const { initSocketServer } = require('../src/realtime/socketServer');
+const { removeUploadedFileQuietly } = require('../src/utils/fileUpload');
 
 let server;
+let io;
 let baseUrl;
+let originUrl;
 
 function signMetaWebhook(payload, secret) {
   const raw = typeof payload === 'string' ? payload : JSON.stringify(payload);
@@ -42,16 +46,22 @@ async function req(path, { method = 'GET', body = null, token = null, headers = 
 test.before(async () => {
   await new Promise((resolve) => {
     server = http.createServer(app);
+    io = initSocketServer(server);
     server.listen(0, '127.0.0.1', () => {
       const addr = server.address();
-      baseUrl = `http://127.0.0.1:${addr.port}/api/v1`;
+      originUrl = `http://127.0.0.1:${addr.port}`;
+      baseUrl = `${originUrl}/api/v1`;
       resolve();
     });
   });
 });
 
 test.after(async () => {
-  await new Promise((resolve) => server.close(resolve));
+  if (io) {
+    await new Promise((resolve) => io.close(() => resolve()));
+  } else {
+    await new Promise((resolve) => server.close(resolve));
+  }
   await db.pool.end();
 });
 
@@ -1173,7 +1183,9 @@ test('Phase 2 QA: Multi-Tenant Isolation — Institute B cannot read, mutate or 
   assert.equal((await req(`/exams/${yExamId}/results`, { token: apexOwner })).status, 404);
   assert.equal((await req(`/exams/${yExamId}/students/${yStudentId}/rank-card.pdf`, { token: apexOwner })).status, 404);
   assert.equal((await req(`/tests/${yTestId}/analytics`, { token: apexOwner })).status, 404);
+  assert.equal((await req(`/tests/${yTestId}/questions`, { token: apexOwner })).status, 404);
   assert.equal((await req(`/tests/${yTestId}/status`, { method: 'PATCH', token: apexOwner, body: { status: 'draft' } })).status, 404);
+  assert.equal((await req(`/tests/${yTestId}`, { method: 'DELETE', token: apexOwner })).status, 404);
   assert.equal((await req(`/attendance?batchId=${yBatchId}&date=2026-12-04`, { token: apexOwner })).status, 404);
   assert.equal((await req(`/users/${yUserId}`, { method: 'PATCH', token: apexOwner, body: { status: 'suspended' } })).status, 404);
   assert.equal((await req(`/roles/${yRoleId}/permissions`, { method: 'PUT', token: apexOwner, body: { permissions: [] } })).status, 404);
@@ -1345,4 +1357,518 @@ test('Phase 2 QA: Same-institute student cannot tamper with another student live
   await db.query('DELETE FROM students WHERE id = ?', [admitB.data.data.studentId]);
   await db.query('DELETE FROM parents WHERE id = ?', [admitB.data.data.parentId]);
   await db.query('DELETE FROM users WHERE email IN (?, ?)', [stuBEmail, parBEmail]);
+});
+
+test('Public institute website serves ongoing & upcoming courses, faculty showcase without PII leaks', async () => {
+  const site = await req('/public/yuva-career-academy/website');
+  assert.equal(site.status, 200);
+  assert.equal(site.data.data.institute.slug, 'yuva-career-academy');
+  assert.ok(Array.isArray(site.data.data.ongoingCourses) && site.data.data.ongoingCourses.length >= 1);
+  assert.ok(Array.isArray(site.data.data.upcomingCourses) && site.data.data.upcomingCourses.length >= 1);
+  assert.ok(Array.isArray(site.data.data.faculty) && site.data.data.faculty.length >= 1);
+
+  for (const fac of site.data.data.faculty) {
+    assert.ok(fac.name);
+    assert.equal(fac.password_hash, undefined);
+    assert.equal(fac.email, undefined);
+    assert.equal(fac.phone, undefined);
+  }
+});
+
+test('Faculty dashboard, real PDF notes upload/download, and timetable CRUD preserve strict scope', async () => {
+  const riaLogin = await req('/auth/login', {
+    method: 'POST',
+    body: { email: 'ria.sharma@yuvaacademy.in', password: 'Demo@12345', deviceType: 'android' },
+  });
+  assert.equal(riaLogin.status, 200);
+  const riaToken = riaLogin.data.data.accessToken;
+
+  const dash = await req('/analytics/faculty-dashboard', { token: riaToken });
+  assert.equal(dash.status, 200);
+  assert.ok(dash.data.data.batches.length >= 1);
+  assert.ok(Array.isArray(dash.data.data.timetable));
+  const assignedBatchId = dash.data.data.batches[0].id;
+
+  // Reject student from accessing faculty-dashboard
+  const studentLogin = await req('/auth/login', {
+    method: 'POST',
+    body: { email: 'student@yuvaacademy.in', password: 'Demo@12345', deviceType: 'android' },
+  });
+  assert.equal(studentLogin.status, 200);
+  const stuToken = studentLogin.data.data.accessToken;
+
+  const stuDashBlock = await req('/analytics/faculty-dashboard', { token: stuToken });
+  assert.equal(stuDashBlock.status, 403);
+
+  const initialStuPortal = await req('/portal/student', { token: stuToken });
+  assert.equal(initialStuPortal.status, 200);
+  const stuBatchId = initialStuPortal.data.data.student.batch_id || assignedBatchId;
+
+  // Reject fake PDF upload (failed %PDF magic header)
+  const fakeForm = new FormData();
+  fakeForm.append('title', 'Invalid Fake PDF');
+  fakeForm.append('batch_id', String(stuBatchId));
+  fakeForm.append('file', new Blob(['NOT_A_REAL_PDF_BINARY'], { type: 'application/pdf' }), 'fake.pdf');
+  const fakeUploadRes = await fetch(`${baseUrl}/institute/library/upload`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${riaToken}` },
+    body: fakeForm,
+  });
+  assert.equal(fakeUploadRes.status, 400);
+
+  // Valid PDF upload to student's batch
+  const pdfPayload = Buffer.from('%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%EOF');
+  const goodForm = new FormData();
+  goodForm.append('title', 'Trigonometry Master Notes');
+  goodForm.append('subject_name', 'Mathematics');
+  goodForm.append('batch_id', String(stuBatchId));
+  goodForm.append('resource_type', 'pdf_notes');
+  goodForm.append('file', new Blob([pdfPayload], { type: 'application/pdf' }), 'trig-notes.pdf');
+
+  const uploadRes = await fetch(`${baseUrl}/institute/library/upload`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${riaToken}` },
+    body: goodForm,
+  });
+  assert.equal(uploadRes.status, 201);
+  const uploadJson = await uploadRes.json();
+  const noteId = uploadJson.data.id;
+  assert.equal(uploadJson.data.has_file, true);
+
+  // Student in same batch sees note & downloads binary PDF
+  const stuPortal = await req('/portal/student', { token: stuToken });
+  assert.equal(stuPortal.status, 200);
+  assert.ok(stuPortal.data.data.studyMaterials.some((m) => Number(m.id) === Number(noteId)));
+
+  const downloadRes = await req(`/institute/library/${noteId}/download`, { token: stuToken });
+  assert.equal(downloadRes.status, 200);
+  assert.ok(downloadRes.data.toString('ascii', 0, 5).startsWith('%PDF-'));
+
+  // Cross-tenant owner MUST NOT download Yuva's PDF note
+  const apexLogin = await req('/auth/login', {
+    method: 'POST',
+    body: { email: 'owner@apexscience.in', password: 'Demo@12345', deviceType: 'android' },
+  });
+  const apexToken = apexLogin.data.data.accessToken;
+  const crossTenantDl = await req(`/institute/library/${noteId}/download`, { token: apexToken });
+  assert.equal(crossTenantDl.status, 404);
+
+  // Cleanup uploaded note
+  const delNote = await req(`/institute/library/${noteId}`, { method: 'DELETE', token: riaToken });
+  assert.equal(delNote.status, 200);
+});
+
+test('Real-time Socket.IO chat, PDF attachment sharing, and strict batch/tenant isolation', async () => {
+  const riaLogin = await req('/auth/login', {
+    method: 'POST',
+    body: { email: 'ria.sharma@yuvaacademy.in', password: 'Demo@12345', deviceType: 'android' },
+  });
+  const riaToken = riaLogin.data.data.accessToken;
+  const riaUserId = riaLogin.data.data.user.id;
+
+  const stuLogin = await req('/auth/login', {
+    method: 'POST',
+    body: { email: 'student@yuvaacademy.in', password: 'Demo@12345', deviceType: 'android' },
+  });
+  assert.equal(stuLogin.status, 200);
+  const stuToken = stuLogin.data.data.accessToken;
+  const stuUserId = stuLogin.data.data.user.id;
+
+  const apexLogin = await req('/auth/login', {
+    method: 'POST',
+    body: { email: 'owner@apexscience.in', password: 'Demo@12345', deviceType: 'android' },
+  });
+  const apexToken = apexLogin.data.data.accessToken;
+
+  // Verify Socket.IO Engine.IO handshake rejects unauthenticated clients and connects authenticated student
+  const unauthHandshake = await fetch(`${originUrl}/socket.io/?EIO=4&transport=polling`);
+  assert.equal(unauthHandshake.status, 200);
+  const unauthSid = JSON.parse((await unauthHandshake.text()).slice(1)).sid;
+  await fetch(`${originUrl}/socket.io/?EIO=4&transport=polling&sid=${unauthSid}`, {
+    method: 'POST',
+    body: '40',
+  });
+  const unauthPoll = await (await fetch(`${originUrl}/socket.io/?EIO=4&transport=polling&sid=${unauthSid}`)).text();
+  assert.ok(unauthPoll.includes('44') || unauthPoll.includes('Authentication'), `Expected Socket auth rejection, got: ${unauthPoll}`);
+
+  // Connect authenticated Student socket over Engine.IO v4 polling
+  const stuHandshakeRes = await fetch(`${originUrl}/socket.io/?EIO=4&transport=polling`, {
+    headers: { Authorization: `Bearer ${stuToken}` },
+  });
+  const stuSid = JSON.parse((await stuHandshakeRes.text()).slice(1)).sid;
+  await fetch(`${originUrl}/socket.io/?EIO=4&transport=polling&sid=${stuSid}`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${stuToken}` },
+    body: '40',
+  });
+  const stuAck = await (
+    await fetch(`${originUrl}/socket.io/?EIO=4&transport=polling&sid=${stuSid}`, {
+      headers: { Authorization: `Bearer ${stuToken}` },
+    })
+  ).text();
+  assert.ok(stuAck.includes('40{'), `Expected Socket.IO namespace ACK, got: ${stuAck}`);
+
+  // Teacher sends direct chat message WITH a real PDF attachment to Student
+  const pdfBytes = Buffer.from('%PDF-1.4\n1 0 obj << >> endobj\n%%EOF');
+  const msgForm = new FormData();
+  msgForm.append('channel_type', 'direct');
+  msgForm.append('recipient_user_id', String(stuUserId));
+  msgForm.append('message_text', 'Here is your Quadratic Equations Doubt PDF');
+  msgForm.append('file', new Blob([pdfBytes], { type: 'application/pdf' }), 'quadratic-solution.pdf');
+
+  // Drain initial presence event (chat:online-users) cleanly, then verify live chat:message push on send
+  const pollPacket = async () =>
+    (
+      await fetch(`${originUrl}/socket.io/?EIO=4&transport=polling&sid=${stuSid}`, {
+        headers: { Authorization: `Bearer ${stuToken}` },
+      })
+    ).text();
+
+  const sendRes = await fetch(`${baseUrl}/chat/messages`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${riaToken}` },
+    body: msgForm,
+  });
+  assert.equal(sendRes.status, 201);
+  const sentJson = await sendRes.json();
+  const chatMsgId = sentJson.data.id;
+  assert.equal(sentJson.data.has_attachment, true);
+
+  let collectedSocketPackets = '';
+  for (let i = 0; i < 4; i++) {
+    collectedSocketPackets += await pollPacket();
+    if (collectedSocketPackets.includes('chat:message') && collectedSocketPackets.includes('Quadratic Equations Doubt PDF')) {
+      break;
+    }
+  }
+  assert.ok(
+    collectedSocketPackets.includes('chat:message') && collectedSocketPackets.includes('Quadratic Equations Doubt PDF'),
+    `Expected realtime chat:message push over Socket.IO, got: ${collectedSocketPackets}`
+  );
+
+  // Student downloads chat PDF attachment
+  const stuAttachRes = await req(`/chat/messages/${chatMsgId}/attachment`, { token: stuToken });
+  assert.equal(stuAttachRes.status, 200);
+  assert.ok(stuAttachRes.data.toString('ascii', 0, 5).startsWith('%PDF-'));
+
+  // Student reads thread
+  const thread = await req(`/chat/messages?peerUserId=${riaUserId}`, { token: stuToken });
+  assert.equal(thread.status, 200);
+  assert.ok(thread.data.data.some((m) => Number(m.id) === Number(chatMsgId)));
+
+  // Cross-tenant isolation: Apex owner cannot access Yuva chat history or download Yuva chat PDF
+  const crossChat = await req(`/chat/messages?peerUserId=${stuUserId}`, { token: apexToken });
+  assert.equal(crossChat.status, 404);
+  const crossAttach = await req(`/chat/messages/${chatMsgId}/attachment`, { token: apexToken });
+  assert.equal(crossAttach.status, 404);
+
+  // Cleanup test chat record + upload artifact
+  const rowCleanup = await db.queryOne('SELECT attachment_path FROM chat_messages WHERE id = ?', [chatMsgId]);
+  await db.query('DELETE FROM chat_messages WHERE id = ?', [chatMsgId]);
+  if (rowCleanup?.attachment_path) removeUploadedFileQuietly(rowCleanup.attachment_path);
+});
+
+test('Authenticated user can change password via CSRF-protected endpoint and wrong password is rejected', async () => {
+  const targetUser = await db.queryOne("SELECT id, password_hash FROM users WHERE email = 'branch@yuvaacademy.in'");
+  const loginRes = await req('/auth/login', {
+    method: 'POST',
+    body: { email: 'branch@yuvaacademy.in', password: 'Demo@12345', deviceType: 'android' },
+  });
+  assert.equal(loginRes.status, 200);
+  const tok = loginRes.data.data.accessToken;
+
+  const wrongCur = await req('/auth/change-password', {
+    method: 'POST',
+    token: tok,
+    body: { currentPassword: 'WrongPassword123!', newPassword: 'ChangedPass#2026' },
+  });
+  assert.equal(wrongCur.status, 401);
+  assert.equal(wrongCur.data.code, 'INVALID_CURRENT_PASSWORD');
+
+  const okChange = await req('/auth/change-password', {
+    method: 'POST',
+    token: tok,
+    body: { currentPassword: 'Demo@12345', newPassword: 'ChangedPass#2026' },
+  });
+  assert.equal(okChange.status, 200);
+
+  const reloginNew = await req('/auth/login', {
+    method: 'POST',
+    body: { email: 'branch@yuvaacademy.in', password: 'ChangedPass#2026', deviceType: 'android' },
+  });
+  assert.equal(reloginNew.status, 200);
+
+  // Restore original password hash cleanly
+  await db.query('UPDATE users SET password_hash = ? WHERE id = ?', [targetUser.password_hash, targetUser.id]);
+});
+
+test('One-Click Notice assigns portal-appropriate notification links for parents, students, and staff', async () => {
+  const ownerLogin = await req('/auth/login', {
+    method: 'POST',
+    body: { email: 'owner@yuvaacademy.in', password: 'Demo@12345', deviceType: 'android' },
+  });
+  assert.equal(ownerLogin.status, 200);
+  const ownerToken = ownerLogin.data.data.accessToken;
+
+  const uniqueTitle = `Audit Notice ${Date.now()}`;
+  const res = await req('/communication/notices', {
+    method: 'POST',
+    token: ownerToken,
+    body: {
+      title: uniqueTitle,
+      message: 'Automated verification notice across all portals.',
+      audience: 'all',
+      channel: 'in_app',
+      priority: 'normal',
+    },
+  });
+  assert.equal(res.status, 201);
+  const noticeId = res.data.data.noticeId;
+
+  const parentUser = await db.queryOne("SELECT id FROM users WHERE email = 'parent@yuvaacademy.in'");
+  const studentUser = await db.queryOne("SELECT id FROM users WHERE email = 'student@yuvaacademy.in'");
+  const parentNotif = await db.queryOne(
+    'SELECT link FROM notifications WHERE user_id = ? AND title = ? ORDER BY id DESC LIMIT 1',
+    [parentUser.id, uniqueTitle]
+  );
+  const studentNotif = await db.queryOne(
+    'SELECT link FROM notifications WHERE user_id = ? AND title = ? ORDER BY id DESC LIMIT 1',
+    [studentUser.id, uniqueTitle]
+  );
+
+  assert.equal(parentNotif?.link, '/parent-portal');
+  assert.equal(studentNotif?.link, '/student-portal');
+
+  // Cleanup test notice and generated notifications cleanly
+  await db.query('DELETE FROM notifications WHERE title = ?', [uniqueTitle]);
+  await db.query('DELETE FROM notices WHERE id = ?', [noticeId]);
+});
+
+test('AI Question Generator supports English/Reasoning presets, ai-jobs, bulk save, question edit, test paper preview, and test delete', async () => {
+  const teacherLogin = await req('/auth/login', {
+    method: 'POST',
+    body: { email: 'ria.sharma@yuvaacademy.in', password: 'Demo@12345', deviceType: 'android' },
+  });
+  assert.equal(teacherLogin.status, 200);
+  const tToken = teacherLogin.data.data.accessToken;
+
+  const jobsRes = await req('/tests/ai-jobs', { token: tToken });
+  assert.equal(jobsRes.status, 200);
+  assert.equal(Array.isArray(jobsRes.data.data.jobs), true);
+  assert.equal(typeof jobsRes.data.data.hasGeminiKey, 'boolean');
+
+  // Preview-only generation for English (auto_save: false) must return domain-specific English MCQs
+  const engPreview = await req('/tests/ai-generate', {
+    method: 'POST',
+    token: tToken,
+    body: { subject: 'English', topic: 'Grammar & Tenses', difficulty: 'easy', count: 2, auto_save: false },
+  });
+  assert.equal(engPreview.status, 201);
+  assert.equal(engPreview.data.data.questions.length, 2);
+  assert.equal(engPreview.data.data.questions[0].subject, 'English');
+  assert.equal(engPreview.data.data.questions[0].id, undefined);
+
+  // Bulk save curated preview questions into bank
+  const bulkSave = await req('/tests/questions/bulk', {
+    method: 'POST',
+    token: tToken,
+    body: { questions: engPreview.data.data.questions.map((q) => ({ ...q, source: 'ai_generated' })) },
+  });
+  assert.equal(bulkSave.status, 201);
+  assert.equal(bulkSave.data.data.length, 2);
+  const q1Id = bulkSave.data.data[0].id;
+  const q2Id = bulkSave.data.data[1].id;
+
+  // Edit question inline
+  const patched = await req(`/tests/questions/${q1Id}`, {
+    method: 'PATCH',
+    token: tToken,
+    body: { topic: 'Grammar Mastery Edited', marks: 5 },
+  });
+  assert.equal(patched.status, 200);
+  assert.equal(patched.data.data.topic, 'Grammar Mastery Edited');
+  assert.equal(Number(patched.data.data.marks), 5);
+
+  // Create test, inspect attached paper via GET /:id/questions, then delete cleanly
+  const newTest = await req('/tests', {
+    method: 'POST',
+    token: tToken,
+    body: {
+      title: 'English Studio QA Quiz',
+      subject: 'English',
+      duration_minutes: 15,
+      question_ids: [q1Id, q2Id],
+      status: 'draft',
+    },
+  });
+  assert.equal(newTest.status, 201);
+  const newTestId = newTest.data.data.id;
+
+  const paperRes = await req(`/tests/${newTestId}/questions`, { token: tToken });
+  assert.equal(paperRes.status, 200);
+  assert.equal(paperRes.data.data.questions.length, 2);
+  assert.equal(paperRes.data.data.questions[0].topic, 'Grammar Mastery Edited');
+
+  // Verify deleted cleanly + leftover test/questions cleaned up
+  const delTest = await req(`/tests/${newTestId}`, { method: 'DELETE', token: tToken });
+  assert.equal(delTest.status, 200);
+  assert.equal((await req(`/tests/${newTestId}/questions`, { token: tToken })).status, 404);
+  assert.equal((await req(`/tests/questions/${q1Id}`, { method: 'DELETE', token: tToken })).status, 200);
+  assert.equal((await req(`/tests/questions/${q2Id}`, { method: 'DELETE', token: tToken })).status, 200);
+});
+
+test('Reports & Analytics honors weekly/monthly/yearly periods and typed CSV/PDF exports with permission guards', async () => {
+  const beforeExports = await db.queryOne('SELECT COALESCE(MAX(id), 0) AS maxId FROM report_exports');
+  const riaLogin = await req('/auth/login', {
+    method: 'POST',
+    body: { email: 'ria.sharma@yuvaacademy.in', password: 'Demo@12345', deviceType: 'android' },
+  });
+  const ownerLogin = await req('/auth/login', {
+    method: 'POST',
+    body: { email: 'owner@yuvaacademy.in', password: 'Demo@12345', deviceType: 'android' },
+  });
+  assert.equal(riaLogin.status, 200);
+  assert.equal(ownerLogin.status, 200);
+  const tToken = riaLogin.data.data.accessToken;
+  const oToken = ownerLogin.data.data.accessToken;
+
+  const [weeklyRes, yearlyRes] = await Promise.all([
+    req('/analytics/reports?period=weekly', { token: tToken }),
+    req('/analytics/reports?period=yearly', { token: tToken }),
+  ]);
+  assert.equal(weeklyRes.status, 200);
+  assert.equal(yearlyRes.status, 200);
+  assert.equal(weeklyRes.data.data.period, 'weekly');
+  assert.equal(yearlyRes.data.data.period, 'yearly');
+  assert.equal(typeof weeklyRes.data.data.kpis.collectionRate, 'number');
+  assert.equal(typeof weeklyRes.data.data.kpis.totalReportsGenerated, 'number');
+
+  // Typed CSV exports: teacher allowed for attendance/teachers, forbidden for fees
+  const attCsv = await req('/analytics/export.csv?type=attendance&period=weekly', { token: tToken });
+  assert.equal(attCsv.status, 200);
+  assert.ok(attCsv.data.toString().includes('Period Bucket,Present,Absent,On Leave,Attendance %'));
+
+  const teaCsv = await req('/analytics/export.csv?type=teachers', { token: tToken });
+  assert.equal(teaCsv.status, 200);
+  assert.ok(teaCsv.data.toString().includes('Teacher Name,Role / Subject,Batches Assigned'));
+
+  const feeForbidden = await req('/analytics/export.csv?type=fees', { token: tToken });
+  assert.equal(feeForbidden.status, 403);
+
+  const feeOwner = await req('/analytics/export.csv?type=fees&period=yearly', { token: oToken });
+  assert.equal(feeOwner.status, 200);
+  assert.ok(feeOwner.data.toString().includes('Collected INR'));
+
+  await db.query('DELETE FROM report_exports WHERE id > ?', [beforeExports.maxId]);
+});
+
+test('Communication notices delete, batch targeting, and Automation/Instagram CRUD work with tenant isolation', async () => {
+  const ownerLogin = await req('/auth/login', {
+    method: 'POST',
+    body: { email: 'owner@yuvaacademy.in', password: 'Demo@12345', deviceType: 'android' },
+  });
+  const apexLogin = await req('/auth/login', {
+    method: 'POST',
+    body: { email: 'owner@apexscience.in', password: 'Demo@12345', deviceType: 'android' },
+  });
+  assert.equal(ownerLogin.status, 200);
+  assert.equal(apexLogin.status, 200);
+  const oToken = ownerLogin.data.data.accessToken;
+  const aToken = apexLogin.data.data.accessToken;
+
+  const batchesRes = await req('/institute/batches', { token: oToken });
+  const batchId = batchesRes.data.data[0].id;
+  const title = `Batch Notice ${Date.now()}`;
+
+  const createNotice = await req('/communication/notices', {
+    method: 'POST',
+    token: oToken,
+    body: {
+      title,
+      message: 'Targeted batch revision schedule.',
+      audience: 'batch',
+      batch_id: batchId,
+      channel: 'in_app',
+      priority: 'urgent',
+    },
+  });
+  assert.equal(createNotice.status, 201);
+  const noticeId = createNotice.data.data.noticeId;
+
+  // Cross-tenant delete must return 404
+  assert.equal((await req(`/communication/notices/${noticeId}`, { method: 'DELETE', token: aToken })).status, 404);
+  assert.equal((await req(`/communication/notices/${noticeId}`, { method: 'DELETE', token: oToken })).status, 200);
+  await db.query('DELETE FROM notifications WHERE title = ?', [title]);
+
+  // Workflow CRUD + run for enquiry_created + delete
+  const wfRes = await req('/automation/workflows', {
+    method: 'POST',
+    token: oToken,
+    body: {
+      name: 'QA Instant Lead Followup',
+      trigger_event: 'enquiry_created',
+      action_type: 'send_whatsapp',
+      template_message: 'Thanks for visiting Yuva Career Academy!',
+    },
+  });
+  assert.equal(wfRes.status, 201);
+  const wfId = wfRes.data.data.id;
+
+  const runRes = await req(`/automation/workflows/${wfId}/run`, { method: 'POST', token: oToken });
+  assert.equal(runRes.status, 200);
+  assert.ok(runRes.data.data.summary.includes('admission enquiries'));
+
+  assert.equal((await req(`/automation/workflows/${wfId}`, { method: 'DELETE', token: aToken })).status, 404);
+  assert.equal((await req(`/automation/workflows/${wfId}`, { method: 'DELETE', token: oToken })).status, 200);
+
+  // IG Rule create & delete
+  const igRes = await req('/automation/instagram/rules', {
+    method: 'POST',
+    token: oToken,
+    body: {
+      keyword: 'TESTKEYWORD99',
+      match_type: 'exact',
+      reply_template: 'Check DM for details {{username}}!',
+      auto_capture_lead: false,
+    },
+  });
+  assert.equal(igRes.status, 201);
+  const igRuleId = igRes.data.data.id;
+  assert.equal((await req(`/automation/instagram/rules/${igRuleId}`, { method: 'DELETE', token: aToken })).status, 404);
+  assert.equal((await req(`/automation/instagram/rules/${igRuleId}`, { method: 'DELETE', token: oToken })).status, 200);
+});
+
+test('Parent Portal returns leaveRequests, studyMaterials, and batch-scoped onlineTests', async () => {
+  const parentLogin = await req('/auth/login', {
+    method: 'POST',
+    body: { email: 'parent@yuvaacademy.in', password: 'Demo@12345', deviceType: 'android' },
+  });
+  assert.equal(parentLogin.status, 200);
+  const pToken = parentLogin.data.data.accessToken;
+
+  const portalBefore = await req('/portal/parent', { token: pToken });
+  assert.equal(portalBefore.status, 200);
+  const dash = portalBefore.data.data.activeDashboard;
+  assert.ok(Array.isArray(dash.leaveRequests));
+  assert.ok(Array.isArray(dash.studyMaterials));
+  assert.ok(Array.isArray(dash.installments));
+
+  const leaveRes = await req('/institute/leaves', {
+    method: 'POST',
+    token: pToken,
+    body: {
+      student_id: dash.student.id,
+      from_date: '2026-12-15',
+      to_date: '2026-12-16',
+      reason: 'Parent portal medical checkup test',
+    },
+  });
+  assert.equal(leaveRes.status, 201);
+  const leaveId = leaveRes.data.data.id;
+
+  const portalAfter = await req('/portal/parent', { token: pToken });
+  assert.equal(portalAfter.status, 200);
+  assert.ok(portalAfter.data.data.activeDashboard.leaveRequests.some((l) => l.id === leaveId));
+
+  await db.query('DELETE FROM leave_requests WHERE id = ?', [leaveId]);
 });

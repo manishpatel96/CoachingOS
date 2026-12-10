@@ -520,4 +520,43 @@ router.post(
   })
 );
 
+// POST /api/v1/auth/change-password (Authenticated user changes own password)
+router.post(
+  '/change-password',
+  csrfProtect,
+  authenticate,
+  asyncHandler(async (req, res) => {
+    const schema = z.object({
+      currentPassword: z.string().min(1, 'Current password is required'),
+      newPassword: z.string().min(8, 'New password must be at least 8 characters'),
+    });
+    const { currentPassword, newPassword } = schema.parse(req.body);
+
+    const row = await db.queryOne('SELECT id, password_hash FROM users WHERE id = ?', [req.user.id]);
+    if (!row) throw new AppError('User account not found', 404, 'NOT_FOUND');
+
+    const matches = await verifyPassword(currentPassword, row.password_hash);
+    if (!matches) {
+      throw new AppError('Current password is incorrect', 401, 'INVALID_CURRENT_PASSWORD');
+    }
+
+    const nextHash = await hashPassword(newPassword);
+    await db.query('UPDATE users SET password_hash = ?, must_set_password = 0 WHERE id = ?', [
+      nextHash,
+      req.user.id,
+    ]);
+
+    await recordAuditLog({
+      tenantId: req.user.tenantId || null,
+      userId: req.user.id,
+      action: 'auth.password_changed',
+      entityType: 'user',
+      entityId: req.user.id,
+      ipAddress: req.ip,
+    });
+
+    res.json({ success: true, message: 'Password updated successfully' });
+  })
+);
+
 module.exports = router;
