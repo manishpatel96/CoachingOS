@@ -8,9 +8,9 @@ import {
   Brain,
   BrainCircuit,
   Building2,
+  CalendarDays,
   Check,
   ChevronDown,
-  ChevronRight,
   ClipboardList,
   GraduationCap,
   HeartHandshake,
@@ -140,11 +140,11 @@ const ROLE_SPACES = [
 const FAQS = [
   {
     question: 'Who is CoachingOS built for?',
-    answer: 'CoachingOS is designed for coaching institutes and the people who make them work ? owners, branch admins, operations staff, teachers, students, and parents.',
+    answer: 'CoachingOS is designed for coaching institutes and the people who make them work, including owners, branch admins, operations staff, teachers, students, and parents.',
   },
   {
     question: 'Can I explore the platform before signing in?',
-    answer: 'Yes. The public demos include an institute website, a student test app, and an online admission experience. They are linked in the ?Take a closer look? section.',
+    answer: 'Yes. The public demos include an institute website, a student test app, and an online admission experience. You can explore all three in the demos section.',
   },
   {
     question: 'How do I get started with my institute?',
@@ -180,6 +180,17 @@ export default function LandingPage() {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   useEffect(() => {
+    if (!mobileNavOpen) return undefined;
+
+    const closeOnEscape = (event) => {
+      if (event.key === 'Escape') setMobileNavOpen(false);
+    };
+
+    window.addEventListener('keydown', closeOnEscape);
+    return () => window.removeEventListener('keydown', closeOnEscape);
+  }, [mobileNavOpen]);
+
+  useEffect(() => {
     const revealItems = document.querySelectorAll('[data-reveal]');
     if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return undefined;
     if (!('IntersectionObserver' in window)) return undefined;
@@ -211,11 +222,12 @@ export default function LandingPage() {
       <header className="sticky top-0 z-30 border-b border-slate-200/70 bg-white/90 backdrop-blur-xl">
         <nav className="mx-auto flex max-w-7xl items-center justify-between px-5 py-5 sm:px-8 lg:px-10" aria-label="Main navigation">
           <Logo />
-          <div className="hidden items-center gap-8 md:flex">
-            <a href="#platform" className="text-sm font-semibold text-slate-600 transition hover:text-blue-700">Platform</a>
-            <a href="#features" className="text-sm font-semibold text-slate-600 transition hover:text-blue-700">Features</a>
-            <a href="#roles" className="text-sm font-semibold text-slate-600 transition hover:text-blue-700">For teams</a>
-            <a href="#how-it-works" className="text-sm font-semibold text-slate-600 transition hover:text-blue-700">How it works</a>
+          <div className="hidden items-center gap-6 lg:flex xl:gap-8">
+            <a href="#platform" className="text-sm font-semibold text-slate-600 transition hover:text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-blue-600">Platform</a>
+            <a href="#features" className="text-sm font-semibold text-slate-600 transition hover:text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-blue-600">Features</a>
+            <a href="#roles" className="text-sm font-semibold text-slate-600 transition hover:text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-blue-600">For teams</a>
+            <a href="#experiences" className="text-sm font-semibold text-slate-600 transition hover:text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-blue-600">Demos</a>
+            <a href="#faqs" className="text-sm font-semibold text-slate-600 transition hover:text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-blue-600">FAQs</a>
           </div>
           <div className="flex items-center gap-3">
             <Link to="/login" className="hidden rounded-xl px-4 py-2.5 text-sm font-bold text-slate-700 transition hover:bg-slate-100 sm:inline-flex">
@@ -226,7 +238,7 @@ export default function LandingPage() {
             </Link>
             <button
               type="button"
-              className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200 text-slate-700 transition hover:bg-slate-100 md:hidden"
+              className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200 text-slate-700 transition hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 lg:hidden"
               aria-label={mobileNavOpen ? 'Close navigation menu' : 'Open navigation menu'}
               aria-expanded={mobileNavOpen}
               aria-controls="mobile-navigation"
@@ -237,7 +249,7 @@ export default function LandingPage() {
           </div>
         </nav>
         {mobileNavOpen && (
-          <div id="mobile-navigation" className="border-t border-slate-100 bg-white px-5 py-3 shadow-lg md:hidden">
+          <div id="mobile-navigation" className="border-t border-slate-100 bg-white px-5 py-3 shadow-lg lg:hidden">
             <div className="mx-auto flex max-w-7xl flex-col gap-1">
               {[
                 ['Platform', '#platform'],
@@ -247,7 +259,7 @@ export default function LandingPage() {
                 ['How it works', '#how-it-works'],
                 ['FAQs', '#faqs'],
               ].map(([label, href]) => (
-                <a key={href} href={href} onClick={() => setMobileNavOpen(false)} className="rounded-lg px-3 py-3 text-sm font-semibold text-slate-700 transition hover:bg-blue-50 hover:text-blue-700">
+                <a key={href} href={href} onClick={() => setMobileNavOpen(false)} className="rounded-lg px-3 py-3 text-sm font-semibold text-slate-700 transition hover:bg-blue-50 hover:text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600">
                   {label}
                 </a>
               ))}
@@ -259,88 +271,136 @@ export default function LandingPage() {
         )}
       </header>
 
-      <section className="relative isolate min-h-[720px] overflow-hidden bg-[#f7f9ff] pt-28 sm:pt-32 lg:min-h-[760px]">
-        <div className="pointer-events-none absolute -right-36 -top-32 h-[540px] w-[540px] rounded-full bg-blue-200/40 blur-3xl" />
-        <div className="pointer-events-none absolute -left-48 bottom-0 h-[420px] w-[420px] rounded-full bg-violet-200/35 blur-3xl" />
-        <div className="pointer-events-none absolute inset-0 opacity-[0.32]" style={{ backgroundImage: 'radial-gradient(#94a3b8 0.7px, transparent 0.7px)', backgroundSize: '22px 22px' }} />
+      <section className="relative isolate overflow-hidden bg-[#08142f] py-10 sm:py-12 lg:py-14">
+        <div className="pointer-events-none absolute inset-0 bg-gradient-to-br from-[#08142f] via-[#111d49] to-[#1d2565]" />
+        <div className="pointer-events-none absolute -right-36 -top-32 h-[540px] w-[540px] rounded-full bg-blue-500/25 blur-3xl" />
+        <div className="pointer-events-none absolute -bottom-48 left-1/4 h-[420px] w-[420px] rounded-full bg-violet-500/20 blur-3xl" />
+        <div className="pointer-events-none absolute inset-0 opacity-[0.1]" style={{ backgroundImage: 'radial-gradient(rgba(191, 219, 254, 0.9) 0.7px, transparent 0.7px)', backgroundSize: '22px 22px' }} />
 
-        <div id="main-content" className="relative mx-auto grid max-w-7xl items-center gap-12 px-5 pb-20 sm:px-8 lg:grid-cols-[0.94fr_1.06fr] lg:gap-10 lg:px-10 lg:pb-24">
+        <div id="main-content" className="relative mx-auto grid max-w-7xl items-center gap-10 px-5 sm:px-8 md:grid-cols-[0.92fr_1.08fr] md:gap-6 lg:gap-10 lg:px-10">
           <div className="animate-fade-up relative z-10 max-w-2xl">
-            <div className="mb-6 inline-flex items-center gap-2 rounded-full border border-blue-100 bg-white/80 px-3.5 py-2 text-xs font-bold text-blue-800 shadow-sm">
-              <Sparkles className="h-3.5 w-3.5 text-blue-600" />
-              A calmer way to run your coaching institute
+            <div className="mb-6 inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/10 px-3.5 py-2 text-xs font-bold text-blue-100 shadow-sm shadow-slate-950/10 backdrop-blur">
+              <Sparkles className="h-3.5 w-3.5 text-blue-300" />
+              The operating system for coaching institutes
             </div>
-            <h1 className="max-w-[680px] text-4xl font-black leading-[1.08] tracking-[-0.045em] text-slate-950 sm:text-5xl lg:text-[4.25rem]">
+            <h1 className="max-w-[680px] text-4xl font-black leading-[1.08] tracking-[-0.045em] text-white sm:text-5xl md:text-[2.5rem] lg:text-[3.75rem]">
               Less admin.
               <br />
-              <span className="bg-gradient-to-r from-blue-700 via-indigo-600 to-violet-600 bg-clip-text text-transparent">More student</span>
-              <br />
-              success.
+              <span className="bg-gradient-to-r from-sky-300 via-blue-300 to-violet-300 bg-clip-text text-transparent">More time to teach.</span>
             </h1>
-            <p className="mt-6 max-w-xl text-base leading-7 text-slate-600 sm:text-lg sm:leading-8">
-              CoachingOS brings admissions, academics, fees, assessments, and family communication into one thoughtfully connected workspace.
+            <p className="mt-5 max-w-xl text-base leading-7 text-slate-300 sm:text-lg sm:leading-8">
+              Bring admissions, academics, fees, and assessments into one connected workspace, so your team can focus on students.
             </p>
-            <div className="mt-8 flex flex-col gap-3 sm:flex-row">
-              <Link to="/login" className="group inline-flex items-center justify-center gap-2 rounded-xl bg-blue-700 px-6 py-3.5 text-sm font-bold text-white shadow-xl shadow-blue-700/20 transition hover:-translate-y-0.5 hover:bg-blue-800">
-                Explore CoachingOS <ArrowRight className="h-4 w-4 transition-transform group-hover:translate-x-1" />
+            <div className="mt-6 flex flex-col gap-3 lg:flex-row">
+              <Link to="/login" className="group inline-flex w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-6 py-3.5 text-sm font-bold text-white shadow-xl shadow-blue-950/30 transition hover:-translate-y-0.5 hover:bg-blue-500 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-blue-300 sm:w-fit">
+                Get started <ArrowRight className="h-4 w-4 transition-transform group-hover:translate-x-1" />
               </Link>
-              <a href="#features" className="inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white/80 px-6 py-3.5 text-sm font-bold text-slate-700 transition hover:border-blue-200 hover:text-blue-700">
-                See what?s included <ArrowDown className="h-4 w-4" />
+              <a href="#experiences" className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-white/20 bg-white/[0.06] px-6 py-3.5 text-sm font-bold text-white transition hover:border-white/35 hover:bg-white/10 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-blue-300 sm:w-fit">
+                Explore live demos <ArrowDown className="h-4 w-4" />
               </a>
             </div>
-            <div className="mt-8 flex flex-wrap items-center gap-x-5 gap-y-2 text-xs font-semibold text-slate-500">
-              <span className="inline-flex items-center gap-1.5"><Check className="h-3.5 w-3.5 text-emerald-600" /> Built for coaching institutes</span>
-              <span className="inline-flex items-center gap-1.5"><Check className="h-3.5 w-3.5 text-emerald-600" /> Spaces for every role</span>
-              <span className="inline-flex items-center gap-1.5"><Check className="h-3.5 w-3.5 text-emerald-600" /> One connected platform</span>
+            <div className="mt-6 flex flex-wrap items-center gap-x-5 gap-y-2 text-xs font-semibold text-slate-300">
+              <span className="inline-flex items-center gap-1.5"><Check className="h-3.5 w-3.5 text-emerald-300" /> From admissions to outcomes</span>
+              <span className="inline-flex items-center gap-1.5"><Check className="h-3.5 w-3.5 text-emerald-300" /> Purpose-built role spaces</span>
+              <span className="inline-flex items-center gap-1.5"><Check className="h-3.5 w-3.5 text-emerald-300" /> Try demos without signing in</span>
             </div>
           </div>
 
           <div className="animate-fade-up relative mx-auto w-full max-w-[650px]" style={{ animationDelay: '120ms' }}>
-            <div className="absolute -inset-5 rounded-[2.5rem] bg-gradient-to-tr from-blue-200/50 via-white/20 to-violet-200/50 blur-2xl" />
-            <div className="relative overflow-hidden rounded-[2rem] border border-white bg-white p-2.5 shadow-[0_35px_90px_-28px_rgba(37,54,112,0.28)]">
-              <div className="relative h-[330px] overflow-hidden rounded-[1.5rem] sm:h-[430px]">
-                <img
-                  src="https://images.unsplash.com/photo-1523240795612-9a054b0db644?auto=format&fit=crop&w=1400&q=85"
-                  alt="Students learning and working together on campus"
-                  className="h-full w-full object-cover"
-                  fetchPriority="high"
-                />
-                <div className="absolute inset-0 bg-gradient-to-t from-slate-950/55 via-transparent to-slate-950/10" />
-                <div className="absolute bottom-5 left-5 right-5 text-white sm:bottom-7 sm:left-7">
-                  <p className="text-xs font-bold uppercase tracking-[0.18em] text-blue-100">One connected experience</p>
-                  <p className="mt-2 max-w-md text-2xl font-extrabold leading-tight sm:text-3xl">Bring your team, students, and families closer.</p>
+            <div className="absolute -inset-5 rounded-[2.5rem] bg-gradient-to-tr from-blue-400/25 via-white/10 to-violet-400/25 blur-2xl" />
+            <div role="img" aria-label="Illustrative CoachingOS dashboard preview showing sample student, admissions, attendance, and fee summaries" className="relative overflow-hidden rounded-[1.75rem] border border-white/90 bg-white p-2.5 shadow-[0_35px_90px_-28px_rgba(37,54,112,0.3)] sm:rounded-[2rem]">
+              <div className="overflow-hidden rounded-[1.25rem] border border-slate-200/80 bg-white sm:rounded-[1.5rem]">
+                <div className="flex items-center justify-between border-b border-slate-100 px-4 py-3 sm:px-5">
+                  <div className="flex items-center gap-2.5">
+                    <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-blue-600 to-violet-600 text-white"><GraduationCap className="h-4 w-4" /></span>
+                    <span className="text-sm font-extrabold tracking-tight text-slate-900">CoachingOS</span>
+                    <span className="hidden rounded-full bg-blue-50 px-2 py-1 text-[10px] font-bold text-blue-700 sm:inline-flex">Workspace preview</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="rounded-full border border-blue-100 bg-blue-50 px-2.5 py-1 text-[10px] font-bold text-blue-700 sm:hidden">Sample data</span>
+                    <span className="hidden items-center gap-1.5 rounded-full border border-slate-200 px-2.5 py-1 text-[10px] font-bold text-slate-500 sm:inline-flex"><span className="h-1.5 w-1.5 rounded-full bg-emerald-500" /> Sample data</span>
+                    <span className="flex gap-1" aria-hidden="true"><i className="h-2 w-2 rounded-full bg-slate-200" /><i className="h-2 w-2 rounded-full bg-slate-200" /><i className="h-2 w-2 rounded-full bg-slate-200" /></span>
+                  </div>
+                </div>
+
+                <div className="grid xl:grid-cols-[130px_minmax(0,1fr)]">
+                  <aside className="hidden border-r border-slate-100 bg-white p-3 xl:block" aria-hidden="true">
+                    <p className="px-2 py-2 text-[9px] font-extrabold uppercase tracking-[0.14em] text-slate-400">Workspace</p>
+                    <div className="space-y-1">
+                      <span className="flex items-center gap-2 rounded-lg bg-blue-50 px-2 py-2 text-[11px] font-bold text-blue-700"><LayoutDashboard className="h-3.5 w-3.5" /> Overview</span>
+                      <span className="flex items-center gap-2 rounded-lg px-2 py-2 text-[11px] font-semibold text-slate-500"><Users className="h-3.5 w-3.5" /> Students</span>
+                      <span className="flex items-center gap-2 rounded-lg px-2 py-2 text-[11px] font-semibold text-slate-500"><BookOpen className="h-3.5 w-3.5" /> Academics</span>
+                      <span className="flex items-center gap-2 rounded-lg px-2 py-2 text-[11px] font-semibold text-slate-500"><Wallet className="h-3.5 w-3.5" /> Fees</span>
+                    </div>
+                    <div className="mt-6 rounded-xl bg-gradient-to-br from-blue-50 to-violet-50 p-3">
+                      <Sparkles className="h-4 w-4 text-blue-700" />
+                      <p className="mt-2 text-[10px] font-extrabold text-slate-800">One connected team</p>
+                      <p className="mt-1 text-[9px] leading-4 text-slate-500">The right tools for every role.</p>
+                    </div>
+                  </aside>
+
+                  <div className="min-w-0 bg-[#f8faff] p-3.5 sm:p-5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <p className="text-[10px] font-bold uppercase tracking-[0.14em] text-slate-400">Institute overview</p>
+                        <p className="mt-1 text-sm font-extrabold text-slate-900 sm:text-base">Your day, at a glance</p>
+                      </div>
+                      <span className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-[10px] font-bold text-slate-600"><CalendarDays className="h-3.5 w-3.5 text-blue-600" /> Today</span>
+                    </div>
+
+                    <div className="mt-4 grid grid-cols-2 gap-2 sm:gap-3">
+                      {[
+                        ['Active learners', '1,248', 'Across your batches'],
+                        ['New enquiries', '36', 'Ready for follow-up'],
+                        ['Attendance today', '92%', 'Across active classes'],
+                        ['Fees collected', '₹4.8L', 'This month'],
+                      ].map(([label, value, note], index) => (
+                        <div key={label} className="rounded-xl border border-slate-100 bg-white p-3 shadow-sm shadow-slate-900/[0.02] sm:p-3.5">
+                          <p className="text-[9px] font-semibold text-slate-500 sm:text-[10px]">{label}</p>
+                          <p className="mt-1 text-lg font-black tracking-tight text-slate-900 sm:text-xl">{value}</p>
+                          <p className={`mt-0.5 truncate text-[8px] font-semibold sm:text-[9px] ${index === 1 ? 'text-amber-700' : 'text-slate-400'}`}>{note}</p>
+                        </div>
+                      ))}
+                    </div>
+
+                    <div className="mt-3 grid gap-3 md:grid-cols-[1.15fr_0.85fr]">
+                      <div className="rounded-xl border border-slate-100 bg-white p-3 sm:p-3.5">
+                        <div className="flex items-center justify-between">
+                          <div>
+                            <p className="text-[10px] font-extrabold text-slate-800">Learning activity</p>
+                            <p className="mt-0.5 text-[9px] text-slate-400">A quick weekly snapshot</p>
+                          </div>
+                          <BarChart3 className="h-4 w-4 text-blue-600" />
+                        </div>
+                        <div className="mt-3 flex h-[68px] items-end justify-between gap-2 px-1" aria-hidden="true">
+                          {[32, 54, 41, 76, 58, 88, 66].map((height, index) => (
+                            <span key={index} className="animate-bar-grow w-full rounded-t-md bg-gradient-to-t from-blue-600 to-violet-400" style={{ height: `${height}%`, animationDelay: `${index * 65}ms`, opacity: 0.56 + index * 0.06 }} />
+                          ))}
+                        </div>
+                        <div className="mt-1 flex justify-between px-1 text-[8px] font-semibold text-slate-400"><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span><span>Sun</span></div>
+                      </div>
+                      <div className="rounded-xl border border-slate-100 bg-white p-3 sm:p-3.5">
+                        <p className="text-[10px] font-extrabold text-slate-800">Coming up</p>
+                        <div className="mt-2.5 space-y-2.5">
+                          <div className="flex items-center gap-2"><span className="h-7 w-1 rounded-full bg-blue-500" /><span><span className="block text-[9px] font-bold text-slate-700">Physics · Grade 12</span><span className="text-[8px] text-slate-400">10:30 AM · Classroom 2</span></span></div>
+                          <div className="flex items-center gap-2"><span className="h-7 w-1 rounded-full bg-violet-500" /><span><span className="block text-[9px] font-bold text-slate-700">Biology · NEET prep</span><span className="text-[8px] text-slate-400">12:00 PM · Lab 1</span></span></div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>
 
-            <div className="animate-float-slow absolute -left-2 top-7 hidden w-48 rounded-2xl border border-white/80 bg-white/95 p-4 shadow-xl shadow-slate-900/10 sm:block lg:-left-8">
-              <div className="flex items-center justify-between">
-                <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-blue-50 text-blue-700"><LayoutDashboard className="h-4 w-4" /></span>
-                <span className="rounded-full bg-emerald-50 px-2 py-1 text-[10px] font-bold text-emerald-700">All in one</span>
-              </div>
-              <p className="mt-3 text-sm font-extrabold text-slate-900">Institute overview</p>
-              <p className="mt-1 text-xs leading-5 text-slate-500">A clearer view of the work that moves your institute forward.</p>
-              <div className="mt-3 flex items-end gap-1.5" aria-hidden="true">
-                {[28, 42, 34, 58, 46, 74, 62, 90].map((height, index) => (
-                  <span key={index} className="flex-1 rounded-t-sm bg-gradient-to-t from-blue-600 to-indigo-400" style={{ height: `${height}px`, opacity: 0.5 + index * 0.06 }} />
-                ))}
-              </div>
-            </div>
-
-            <div className="animate-float-slow absolute -bottom-5 right-4 hidden items-center gap-3 rounded-2xl border border-white bg-white/95 p-3.5 shadow-xl shadow-slate-900/10 sm:flex lg:right-0" style={{ animationDelay: '-2s' }}>
-              <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-violet-50 text-violet-700"><BookOpen className="h-5 w-5" /></span>
-              <span><span className="block text-xs font-extrabold text-slate-900">Learning stays central</span><span className="mt-0.5 block text-[11px] text-slate-500">Built around student progress</span></span>
-              <ChevronRight className="h-4 w-4 text-slate-400" />
-            </div>
           </div>
         </div>
-        <div className="absolute bottom-0 left-0 right-0 h-px bg-gradient-to-r from-transparent via-slate-200 to-transparent" />
+        <div className="absolute bottom-0 left-0 right-0 h-px bg-gradient-to-r from-transparent via-white/20 to-transparent" />
       </section>
 
-      <section className="border-b border-slate-100 bg-white py-8">
+      <section className="border-y border-slate-100 bg-gradient-to-r from-white via-blue-50/40 to-white py-8">
         <div className="mx-auto flex max-w-7xl flex-col items-center justify-between gap-5 px-5 sm:px-8 md:flex-row lg:px-10">
           <p className="max-w-sm text-center text-sm font-semibold leading-6 text-slate-500 md:text-left">
-            Everything your institute needs to run smoothly, thoughtfully brought together.
+            One workspace to keep your institute moving forward.
           </p>
           <div className="flex flex-wrap justify-center gap-x-8 gap-y-3 text-sm font-bold text-slate-600 sm:gap-x-10">
             <span className="inline-flex items-center gap-2"><Users className="h-4 w-4 text-blue-600" /> Admissions</span>
@@ -378,7 +438,7 @@ export default function LandingPage() {
               One platform. Fewer moving parts.
             </h2>
             <p className="mt-5 max-w-xl text-base leading-7 text-slate-600">
-              When institute operations live in different places, important details get harder to follow. CoachingOS gives your staff one connected place to manage the everyday ? and gives families a more consistent experience.
+              When institute operations live in different places, important details get harder to follow. CoachingOS gives your staff one connected place to manage day-to-day work while giving families a more consistent experience.
             </p>
             <div className="mt-8 space-y-4">
               {[
@@ -491,7 +551,7 @@ export default function LandingPage() {
             <div>
               <Eyebrow>Simple from day one</Eyebrow>
               <h2 className="mt-5 max-w-md text-3xl font-black leading-tight tracking-[-0.035em] text-slate-950 sm:text-4xl">Designed to make the busy days easier.</h2>
-              <p className="mt-5 max-w-md text-base leading-7 text-slate-600">A connected system that fits the people and processes behind your institute ? without adding more tools to juggle.</p>
+              <p className="mt-5 max-w-md text-base leading-7 text-slate-600">A connected system that fits the people and processes behind your institute without adding more tools to juggle.</p>
               <Link to="/login" className="mt-7 inline-flex items-center gap-2 rounded-xl bg-slate-950 px-5 py-3 text-sm font-bold text-white transition hover:bg-blue-700">
                 Get started <ArrowRight className="h-4 w-4" />
               </Link>
