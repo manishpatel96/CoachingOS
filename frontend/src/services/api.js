@@ -1,6 +1,14 @@
 import axios from 'axios';
 
-const API_BASE = import.meta.env.VITE_API_URL || '/api/v1';
+const configuredApiBase = import.meta.env.VITE_API_URL?.trim();
+const rawApiBase = configuredApiBase || '/api/v1';
+const normalizedApiBase = rawApiBase.replace(/\/+$/, '').replace(/\/health$/i, '');
+
+if (normalizedApiBase !== rawApiBase.replace(/\/+$/, '')) {
+  console.warn(`VITE_API_URL should point to the API base, not its /health endpoint. Using "${normalizedApiBase}".`);
+}
+
+const API_BASE = normalizedApiBase;
 
 export function clearLegacyTokenStorage() {
   try {

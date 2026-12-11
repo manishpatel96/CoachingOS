@@ -5,6 +5,7 @@ import { ToastProvider } from './components/ui/Toast';
 import AppLayout from './layouts/AppLayout';
 
 const LoginPage = lazy(() => import('./pages/LoginPage'));
+const LandingPage = lazy(() => import('./pages/LandingPage'));
 const ActivateAccountPage = lazy(() => import('./pages/ActivateAccountPage'));
 const PublicAdmissionPage = lazy(() => import('./pages/PublicAdmissionPage'));
 const SuperAdminDashboard = lazy(() => import('./pages/SuperAdminDashboard'));
@@ -66,8 +67,8 @@ function ProtectedRoute({ children, roles, permission, anyPermission }) {
 
 function HomeRedirect() {
   const { user, loading } = useAuth();
-  if (loading) return null;
-  if (!user) return <Navigate to="/login" replace />;
+  if (loading) return <PageLoader />;
+  if (!user) return <LandingPage />;
   if (user.roles?.includes('super_admin')) return <Navigate to="/platform" replace />;
   if (user.roles?.includes('parent')) return <Navigate to="/parent-portal" replace />;
   if (user.roles?.includes('student')) return <Navigate to="/student-portal" replace />;
